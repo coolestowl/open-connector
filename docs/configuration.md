@@ -434,8 +434,8 @@ What changes operationally:
 - Keep `catalog/apps-index.json` next to `catalog/apps/` when copying a generated catalog.
 - Reading or running one action reads one provider file. `GET /api/actions`, which serializes every
   action, and action search across many services re-read files as they go.
-- This is a Node and single-binary setting. Cloudflare Workers load the catalog from asset chunks
-  and ignore it.
+- This setting applies to Node and single-binary deployments. [Cloudflare Workers](cloudflare.md#catalog-loading)
+  load schemas on demand from static assets automatically.
 
 ## Cloudflare Workers
 

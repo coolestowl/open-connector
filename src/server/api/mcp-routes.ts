@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { ConnectionService } from "../../connection-service.ts";
 import type { ActionPolicySnapshot } from "../../core/action-policy.ts";
 import type { ActionSearchIndexProvider } from "../../core/action-search.ts";
@@ -16,7 +16,7 @@ export type McpModule = typeof McpRuntime;
 
 const mcpModule = new PromiseCache<McpModule>();
 
-export function loadMcpModule(): Promise<McpModule> {
+function loadMcpModule(): Promise<McpModule> {
   return mcpModule.get("", () => import("../../mcp.ts"));
 }
 
@@ -35,7 +35,7 @@ function rejectMcpMethod(context: Context): Response {
 }
 
 export interface McpRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   customMcp?: CustomMcpService;
   connections: ConnectionService;
   actions: ActionRunner;

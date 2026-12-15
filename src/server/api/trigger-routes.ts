@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { ActionPolicySnapshot } from "../../core/action-policy.ts";
 import type { TriggerMaintenance } from "../../triggers/maintenance.ts";
 import type { TriggerRunner } from "../../triggers/trigger-runner.ts";
@@ -17,7 +17,7 @@ import {
 import { serializeRuntimeTriggerPermissions, writeRuntimeSuccess } from "./runtime-api.ts";
 
 export interface TriggerRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   triggers?: TriggerRunner;
   triggerMaintenance?: TriggerMaintenance;
   getPolicySnapshot: (context: Context) => Promise<ActionPolicySnapshot>;

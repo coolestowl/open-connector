@@ -3,6 +3,7 @@ import type { CatalogProviderMetadata } from "./catalog-store.ts";
 import type { ActionDefinition, ProviderDefinition } from "./core/types.ts";
 
 import { readFile } from "node:fs/promises";
+import { AsyncLru } from "./core/async-lru.ts";
 
 export const defaultLazySchemaCacheFiles = 64;
 
@@ -37,26 +38,16 @@ export async function loadFileCatalog(
     for (const filePath of filePaths)
       addProvider(JSON.parse(await readFile(filePath, "utf8")) as ProviderDefinition, filePath);
   }
-  const cache = new Map<string, Promise<Map<string, ActionDefinition>>>();
+  const cache = new AsyncLru<Map<string, ActionDefinition>>(cacheFiles);
   return {
     providers,
     async readAction(id) {
       const filePath = paths.get(id)!;
-      let pending = cache.get(filePath);
-      cache.delete(filePath);
-      if (!pending) {
-        pending = readFile(filePath, "utf8").then((text) => {
-          const provider = JSON.parse(text) as ProviderDefinition;
-          return new Map(provider.actions.map((action) => [action.id, action]));
-        });
-        const read = pending;
-        void pending.catch(() => {
-          if (cache.get(filePath) === read) cache.delete(filePath);
-        });
-      }
-      cache.set(filePath, pending);
-      while (cache.size > cacheFiles) cache.delete(cache.keys().next().value!);
-      const action = (await pending).get(id);
+      const actions = await cache.get(filePath, async () => {
+        const provider = JSON.parse(await readFile(filePath, "utf8")) as ProviderDefinition;
+        return new Map(provider.actions.map((action) => [action.id, action]));
+      });
+      const action = actions.get(id);
       if (!action) throw new Error(`Catalog action ${id} is missing from ${filePath}`);
       return action;
     },

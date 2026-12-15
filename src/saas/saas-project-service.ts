@@ -1,8 +1,9 @@
-import type { CatalogStore, RuntimeProviderDefinition } from "../catalog-store.ts";
+import type { CatalogSource, ProviderHeader } from "../catalog-store.ts";
 import type { ISecretCodec } from "../server/secrets/secret-codec-core.ts";
 import type { ManagedProject, SaasProjectStore } from "../server/storage/saas-project-store.ts";
 import type { SaasDiscovery, SaasProviderConfig } from "./saas-client.ts";
 
+import { selectCatalog } from "../catalog-store.ts";
 import { measureExecutionPhase } from "../core/execution-timing.ts";
 import { normalizeSaasBaseUrl, SaasClient, SaasError } from "./saas-client.ts";
 
@@ -35,7 +36,7 @@ export type OAuthSource =
     };
 
 export interface SaasProjectServiceOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   store: SaasProjectStore;
   secretCodec: ISecretCodec;
   configuredOrigin?: string;
@@ -188,14 +189,16 @@ export class SaasProjectService {
   ): Promise<{ projectId: string; providerConfigs: SaasProviderConfig[] }> {
     const project = await this.requireProject();
     const discovery = await this.discover(project, signal);
+    const catalog = await selectCatalog(
+      this.options.catalog,
+      discovery.providerConfigs.map((config) => config.service),
+    );
     return {
       projectId: project.projectId,
       providerConfigs: discovery.providerConfigs.flatMap((config) => {
         const provider = this.options.catalog.providers.find((provider) => provider.service === config.service);
         if (!provider?.auth.some((auth) => auth.type === "oauth2")) return [];
-        const actionIds = config.actionIds.filter(
-          (id) => this.options.catalog.actionsById.get(id)?.service === config.service,
-        );
+        const actionIds = config.actionIds.filter((id) => catalog.actionsById.get(id)?.service === config.service);
         return [{ ...config, actionIds }];
       }),
     };
@@ -253,7 +256,8 @@ export class SaasProjectService {
     const project = await this.requireProject(managedProjectId);
     const discovery = await this.discover(project, signal);
     const config = this.findConfig(discovery, service, configId);
-    const supportsAction = config.actionIds.some((id) => this.options.catalog.actionsById.get(id)?.service === service);
+    const catalog = await selectCatalog(this.options.catalog, [service]);
+    const supportsAction = config.actionIds.some((id) => catalog.actionsById.get(id)?.service === service);
     if (!supportsAction && !config.proxyAvailable)
       throw new SaasError(
         "oauth_source_unsupported",
@@ -355,7 +359,7 @@ export class SaasProjectService {
     });
   }
 
-  private getProvider(service: string): RuntimeProviderDefinition {
+  private getProvider(service: string): ProviderHeader {
     const provider = this.options.catalog.providers.find((provider) => provider.service === service);
     if (!provider) throw new SaasError("unknown_service", "Provider was not found.", 404);
     if (!provider.auth.some((auth) => auth.type === "oauth2"))

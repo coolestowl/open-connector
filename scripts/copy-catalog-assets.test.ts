@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { selectCatalog, readAllActions } from "../src/catalog-store.ts";
 import { loadCatalogFromAssets } from "../src/server/cloudflare/catalog-assets.ts";
 import { copyCatalogAssets } from "./copy-catalog-assets.ts";
 
@@ -15,47 +16,107 @@ afterEach(async () => {
 });
 
 describe("copyCatalogAssets", () => {
+  it("loads a provider on demand, shares concurrent reads and retries failed schemas", async () => {
+    const { sourceDir, targetDir } = await fixture();
+    const services = ["alpha", "bravo"];
+    for (const service of services) {
+      const action = {
+        id: `${service}.read`,
+        service,
+        name: "read",
+        description: "Read",
+        inputSchema: { type: "object" },
+        outputSchema: { type: "string" },
+      };
+      await writeFile(
+        join(sourceDir, `${service}.json`),
+        JSON.stringify({ ...providerDefinition(service), actions: [action] }),
+      );
+    }
+    await copyCatalogAssets({ sourceDir, targetDir });
+    const paths: string[] = [];
+    const directory = directoryAssets(targetDir);
+    let fail = true;
+    const catalog = await loadCatalogFromAssets(
+      {
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/catalog/schemas/alpha.json" && fail) {
+            fail = false;
+            return new Response("try again", { status: 503 });
+          }
+          return directory.fetch(request);
+        },
+      },
+      { executableServices: services },
+    );
+    expect(paths).toEqual(["/catalog/index.json"]);
+    expect(await catalog.getAction("../secret")).toBeUndefined();
+    const [first, second] = await Promise.all([selectCatalog(catalog, ["alpha"]), selectCatalog(catalog, ["alpha"])]);
+    expect(first).toBe(second);
+    expect(first.actions[0]).not.toHaveProperty("inputSchema");
+    expect(paths).toEqual(["/catalog/index.json", "/catalog/metadata/alpha.json"]);
+    await expect(catalog.getAction("alpha.read")).rejects.toThrow("503");
+    const [detail, again] = await Promise.all([catalog.getAction("alpha.read"), catalog.getAction("alpha.read")]);
+    expect(detail).toBe(again);
+    expect(detail).toMatchObject({
+      inputSchema: { type: "object" },
+      outputSchema: { type: "string" },
+      execution: { locallyExecutable: true },
+    });
+    expect(paths.slice(2)).toEqual(["/catalog/schemas/alpha.json", "/catalog/schemas/alpha.json"]);
+    const global = await selectCatalog(catalog);
+    expect(global.actions).toHaveLength(2);
+    expect(await global.getAction("alpha.read")).toEqual(detail);
+    expect((await readAllActions(catalog))[0]).toEqual(detail);
+  });
+
   it("writes deterministic, size-bounded chunks in provider filename order", async () => {
     const { sourceDir, targetDir } = await fixture();
-    await writeFile(join(sourceDir, "zulu.json"), JSON.stringify({ service: "zulu", label: "中中" }));
-    await writeFile(join(sourceDir, "alpha.json"), JSON.stringify({ service: "alpha", label: "中中" }));
+    const zulu = { ...providerDefinition("zulu"), label: "中中" };
+    const alpha = { ...providerDefinition("alpha"), label: "中中" };
+    await writeFile(join(sourceDir, "zulu.json"), JSON.stringify(zulu));
+    await writeFile(join(sourceDir, "alpha.json"), JSON.stringify(alpha));
 
-    const index = await copyCatalogAssets({ sourceDir, targetDir, maxChunkBytes: 45 });
+    const index = await copyCatalogAssets({ sourceDir, targetDir, maxChunkBytes: 200 });
 
-    expect(index).toEqual({
-      version: 1,
+    expect(index).toMatchObject({
+      version: 2,
       providerCount: 2,
       chunks: ["apps-0000.json", "apps-0001.json"],
     });
     expect(JSON.parse(await readFile(join(targetDir, "index.json"), "utf8"))).toEqual(index);
-    expect(JSON.parse(await readFile(join(targetDir, "apps-0000.json"), "utf8"))).toEqual([
-      { service: "alpha", label: "中中" },
-    ]);
-    expect(JSON.parse(await readFile(join(targetDir, "apps-0001.json"), "utf8"))).toEqual([
-      { service: "zulu", label: "中中" },
-    ]);
+    expect(JSON.parse(await readFile(join(targetDir, "apps-0000.json"), "utf8"))).toEqual([alpha]);
+    expect(JSON.parse(await readFile(join(targetDir, "apps-0001.json"), "utf8"))).toEqual([zulu]);
     for (const chunk of index.chunks) {
-      expect(Buffer.byteLength(await readFile(join(targetDir, chunk), "utf8"))).toBeLessThanOrEqual(45);
+      expect(Buffer.byteLength(await readFile(join(targetDir, chunk), "utf8"))).toBeLessThanOrEqual(200);
     }
-    expect((await readdir(targetDir)).sort()).toEqual(["apps-0000.json", "apps-0001.json", "index.json"]);
+    expect((await readdir(targetDir)).sort()).toEqual([
+      "apps-0000.json",
+      "apps-0001.json",
+      "index.json",
+      "metadata",
+      "metadata.json",
+      "schemas",
+    ]);
   });
 
   // Production chunks hold ~170 providers each, so the greedy fill and its separator accounting —
   // not the one-provider-per-chunk degenerate case above — are what the byte cap actually rests on.
   it("packs as many providers into a chunk as the byte cap allows", async () => {
     const { sourceDir, targetDir } = await fixture();
-    // Each provider serializes to 9 bytes, so three of them plus two commas and `[`, `]`, `\n`
-    // fill a 32-byte chunk exactly and the fourth must start the next one.
-    for (const s of ["a", "b", "c", "d"]) {
-      await writeFile(join(sourceDir, `${s}.json`), JSON.stringify({ s }));
+    const providers = ["a", "b", "c", "d"].map(providerDefinition);
+    const first = JSON.stringify(providers.slice(0, 3)) + "\n";
+    for (const provider of providers) {
+      await writeFile(join(sourceDir, `${provider.service}.json`), JSON.stringify(provider));
     }
 
-    const index = await copyCatalogAssets({ sourceDir, targetDir, maxChunkBytes: 32 });
+    const index = await copyCatalogAssets({ sourceDir, targetDir, maxChunkBytes: Buffer.byteLength(first) });
 
     expect(index.chunks).toEqual(["apps-0000.json", "apps-0001.json"]);
-    expect(await readFile(join(targetDir, "apps-0000.json"), "utf8")).toBe('[{"s":"a"},{"s":"b"},{"s":"c"}]\n');
-    expect(await readFile(join(targetDir, "apps-0001.json"), "utf8")).toBe('[{"s":"d"}]\n');
-    expect(Buffer.byteLength(await readFile(join(targetDir, "apps-0000.json"), "utf8"))).toBe(32);
+    expect(await readFile(join(targetDir, "apps-0000.json"), "utf8")).toBe(first);
+    expect(await readFile(join(targetDir, "apps-0001.json"), "utf8")).toBe(JSON.stringify(providers.slice(3)) + "\n");
   });
 
   it("replaces chunks left behind by an earlier build", async () => {
@@ -63,11 +124,17 @@ describe("copyCatalogAssets", () => {
     await mkdir(targetDir, { recursive: true });
     await writeFile(join(targetDir, "apps-0007.json"), "[]\n");
     await writeFile(join(targetDir, "apps.json"), "[]\n");
-    await writeFile(join(sourceDir, "alpha.json"), JSON.stringify({ service: "alpha" }));
+    await writeFile(join(sourceDir, "alpha.json"), JSON.stringify(providerDefinition("alpha")));
 
     await copyCatalogAssets({ sourceDir, targetDir });
 
-    expect((await readdir(targetDir)).sort()).toEqual(["apps-0000.json", "index.json"]);
+    expect((await readdir(targetDir)).sort()).toEqual([
+      "apps-0000.json",
+      "index.json",
+      "metadata",
+      "metadata.json",
+      "schemas",
+    ]);
   });
 
   it("accounts for UTF-8 bytes when rejecting an oversized provider", async () => {
@@ -94,8 +161,8 @@ describe("copyCatalogAssets", () => {
 
     const index = await copyCatalogAssets({ sourceDir, targetDir });
 
-    expect(index).toEqual({ version: 1, providerCount: 0, chunks: [] });
-    expect(await readdir(targetDir)).toEqual(["index.json"]);
+    expect(index).toEqual({ version: 2, providerCount: 0, chunks: [], providers: [] });
+    expect(JSON.parse(await readFile(join(targetDir, "metadata.json"), "utf8"))).toEqual([]);
   });
 
   // The index shape and the `apps-NNNN.json` naming are declared once here and once in the worker
@@ -111,6 +178,8 @@ describe("copyCatalogAssets", () => {
 
     expect(index.chunks.length).toBeGreaterThan(1);
     expect(catalog.providers.map((entry) => entry.service)).toEqual(["alpha", "zulu"]);
+    expect(await readAllActions(catalog)).toEqual([]);
+    expect((await selectCatalog(catalog)).providers.map((entry) => entry.service)).toEqual(["alpha", "zulu"]);
   });
 });
 
@@ -123,7 +192,7 @@ describe("copyCatalogAssets with a provider allowlist", () => {
 
     const index = await copyCatalogAssets({ sourceDir, targetDir, providers: ["alpha", "charlie"] });
 
-    expect(index).toEqual({ version: 1, providerCount: 2, chunks: ["apps-0000.json"] });
+    expect(index).toMatchObject({ version: 2, providerCount: 2, chunks: ["apps-0000.json"] });
     const catalog = await loadCatalogFromAssets(directoryAssets(targetDir), {
       executableServices: ["alpha", "charlie"],
     });

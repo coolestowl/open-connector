@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource, RuntimeActionSummary } from "../../catalog-store.ts";
 import type { ConnectionService, ConnectionSummary } from "../../connection-service.ts";
 import type { ActionPolicyDecision, ActionPolicySnapshot } from "../../core/action-policy.ts";
 import type { ExecutionFailureKind } from "../../core/execution-error.ts";
@@ -10,6 +10,7 @@ import type { IProviderLoader } from "../../providers/provider-loader.ts";
 import type { SaasExecutionService } from "../../saas/saas-execution-service.ts";
 import type { IRunLogStore, RunLog, RunLogCaller, RunLogListInput, RunLogPage } from "../storage/runtime-store.ts";
 
+import { getActionSummary } from "../../catalog-store.ts";
 import { ConnectionError } from "../../connection-error.ts";
 import { ExecutionError, ExecutionPolicyError } from "../../core/execution-error.ts";
 import { getExecutionTimings, measureExecutionPhase, withExecutionTimings } from "../../core/execution-timing.ts";
@@ -26,7 +27,7 @@ import { bindTransitFilesToScope } from "../files/transit-file-store.ts";
 import { createRunLogRedaction, safeRunLogError, summarizeForRunLog } from "./run-log-summary.ts";
 
 export interface ActionRunnerOptions extends RuntimeExecutionOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   providerLoader: IProviderLoader;
   connections: ConnectionService;
   runs: IRunLogStore;
@@ -75,8 +76,8 @@ export class ActionRunner {
   }
 
   async run(input: RunActionInput): Promise<ActionRunResult | undefined> {
-    const action = this.options.catalog.actionsById.get(input.actionId);
-    const run = () => this.runAction(input);
+    const action = await getActionSummary(this.options.catalog, input.actionId);
+    const run = () => this.runAction(input, action);
     return withRuntimeExecution(
       this.options,
       { operation: "action", service: action?.service, actionId: action?.id },
@@ -84,8 +85,10 @@ export class ActionRunner {
     );
   }
 
-  private async runAction(input: RunActionInput): Promise<ActionRunResult | undefined> {
-    const action = this.options.catalog.actionsById.get(input.actionId);
+  private async runAction(
+    input: RunActionInput,
+    action: RuntimeActionSummary | undefined,
+  ): Promise<ActionRunResult | undefined> {
     if (!action) {
       this.options.logger?.warn(
         {

@@ -1,10 +1,11 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { ConnectionService } from "../../connection-service.ts";
 import type { ActionPolicySnapshot } from "../../core/action-policy.ts";
 import type { ActionSearchDocument, ActionSearchIndexProvider } from "../../core/action-search.ts";
 import type { Context } from "hono";
 
 import { Hono } from "hono";
+import { readAllActions, selectCatalog } from "../../catalog-store.ts";
 import { ConnectionError } from "../../connection-error.ts";
 import { searchActions } from "../../core/action-search.ts";
 import { renderActionMarkdown } from "./action-markdown.ts";
@@ -25,7 +26,7 @@ function requestMatchesEtag(ifNoneMatch: string | undefined, etag: string): bool
 }
 
 export interface ConsoleCatalogRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   connections: ConnectionService;
   actionSearch: ActionSearchIndexProvider;
   publicOrigin: string;
@@ -60,8 +61,10 @@ export function createConsoleCatalogRoutes({
       return items;
     });
 
-  app.get("/providers", (context) => {
-    const { providerSummariesJson, providerSummariesEtag } = catalog.getProviderDisplay(catalogLocale(context));
+  app.get("/providers", async (context) => {
+    const { providerSummariesJson, providerSummariesEtag } = (await selectCatalog(catalog)).getProviderDisplay(
+      catalogLocale(context),
+    );
     context.header("ETag", providerSummariesEtag);
     if (requestMatchesEtag(context.req.header("If-None-Match"), providerSummariesEtag)) {
       return context.body(null, 304);
@@ -70,19 +73,18 @@ export function createConsoleCatalogRoutes({
   });
 
   app.get("/providers/:service", async (context) => {
-    const provider = catalog
+    const view = await selectCatalog(catalog, [context.req.param("service")]);
+    const provider = view
       .getProviderDisplay(catalogLocale(context))
       .providers.find((p) => p.service === context.req.param("service"));
     if (!provider) return notFound(context);
     return context.json({
       ...provider,
-      actions: await Promise.all(provider.actions.map((action) => catalog.getAction(action.id))),
+      actions: await Promise.all(provider.actions.map((action) => view.getAction(action.id))),
     });
   });
 
-  app.get("/actions", async (context) =>
-    context.json(await Promise.all(catalog.actions.map((action) => catalog.getAction(action.id)))),
-  );
+  app.get("/actions", async (context) => context.json(await readAllActions(catalog)));
 
   app.get("/actions/search", async (context) => {
     const query = readSearchQuery(context);
@@ -90,7 +92,7 @@ export function createConsoleCatalogRoutes({
       return jsonError(context, 400, "invalid_input", query.message);
     }
 
-    const index = await actionSearch.get();
+    const index = await actionSearch.get(query.service);
     return context.json(
       await serializeSearchResults(
         searchActions(index, query.q, {
