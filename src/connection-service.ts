@@ -1,4 +1,4 @@
-import type { CatalogStore, RuntimeProviderDefinition } from "./catalog-store.ts";
+import type { CatalogSource, ProviderHeader } from "./catalog-store.ts";
 import type {
   IConnectionStore,
   StoredConnection,
@@ -85,7 +85,7 @@ export interface ConnectWithoutAuthInput {
 
 export interface ConnectionServiceOptions {
   providerHttpDispatch?: ProviderHttpDispatchOptions;
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   oauthCredentials?: IOAuthCredentialRefresher;
   providerLoader: IProviderLoader;
   store: IConnectionStore;
@@ -165,7 +165,7 @@ type OAuthCredential = Extract<ResolvedCredential, { authType: "oauth2" }>;
  */
 export class ConnectionService {
   private readonly providerHttpDispatch?: ProviderHttpDispatchOptions;
-  private readonly catalog: CatalogStore;
+  private readonly catalog: CatalogSource;
   private readonly credentials: CredentialResolver;
   private readonly oauthCredentials?: IOAuthCredentialRefresher;
   private readonly providerLoader: IProviderLoader;
@@ -218,7 +218,7 @@ export class ConnectionService {
    * Only the first entry is the default.
    */
   private summarizeProviderConnections(
-    provider: RuntimeProviderDefinition,
+    provider: ProviderHeader,
     connections: readonly StoredConnection[],
     preferences: ReadonlyMap<string, boolean>,
   ): ConnectionSummary[] {
@@ -249,6 +249,7 @@ export class ConnectionService {
 
   /** Read which providers the operator enabled in the Marketplace, keyed by service id. */
   private async loadProviderPreferences(): Promise<ReadonlyMap<string, boolean>> {
+    await this.marketplace?.ensureInitialized();
     return new Map(
       ((await this.marketplace?.listProviderPreferences()) ?? []).map((item) => [item.service, item.enabled]),
     );
@@ -789,15 +790,17 @@ export class ConnectionService {
   }
 
   private async resolveMarketplaceSummary(
-    provider: RuntimeProviderDefinition,
+    provider: ProviderHeader,
     connectionName: string | undefined,
     hasStoredSelection: boolean,
   ): Promise<ConnectionSummary | undefined> {
+    if (!connectionName && (hasStoredSelection || this.supportsAuth(provider, "no_auth"))) return undefined;
+    if (connectionName && !connectionName.startsWith("marketplace_")) return undefined;
+    await this.marketplace?.ensureInitialized();
     const marketplaceId = this.marketplace?.getSnapshot()?.definition.id;
     if (connectionName && connectionName !== (marketplaceId ? `marketplace_${marketplaceId}` : undefined)) {
       return undefined;
     }
-    if (!connectionName && (hasStoredSelection || this.supportsAuth(provider, "no_auth"))) return undefined;
     return this.createMarketplaceConnectionSummary(provider, await this.loadProviderPreferences(), !connectionName);
   }
 
@@ -831,7 +834,7 @@ export class ConnectionService {
     this.getAvailableProvider(service);
   }
 
-  private getProvider(service: string): RuntimeProviderDefinition {
+  private getProvider(service: string): ProviderHeader {
     const provider = this.catalog.providers.find((provider) => provider.service === service);
     if (!provider) {
       throw new ConnectionError("unknown_service", `Unknown service: ${service}.`);
@@ -840,9 +843,9 @@ export class ConnectionService {
     return provider;
   }
 
-  private getAvailableProvider(service: string): RuntimeProviderDefinition {
+  private getAvailableProvider(service: string): ProviderHeader {
     const provider = this.getProvider(service);
-    if (provider.actions.length > 0 && provider.execution.locallyExecutableActionCount === 0) {
+    if (provider.execution.actionCount > 0 && provider.execution.locallyExecutableActionCount === 0) {
       throw new ConnectionError("provider_unavailable", `${provider.displayName} is not available in this runtime.`);
     }
 

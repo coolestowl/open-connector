@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
 import type { ConnectionService } from "../connection-service.ts";
 import type { ActionSearchIndexProvider } from "../core/action-search.ts";
 import type { ProviderHttpDispatchOptions } from "../core/provider-http-dispatch.ts";
@@ -31,8 +31,9 @@ import type { RuntimeTokenService, IRuntimeTokenStore } from "./storage/runtime-
 
 import { Hono } from "hono";
 import { compress } from "hono/compress";
+import { catalogSearch } from "../catalog-search.ts";
+import { selectCatalog } from "../catalog-store.ts";
 import { ActionPolicyService } from "../core/action-policy.ts";
-import { createActionSearchIndexProvider } from "../core/action-search.ts";
 import { optionalRecord } from "../core/cast.ts";
 import { ExecutionError } from "../core/execution-error.ts";
 import { getExecutionTimings, withExecutionTimings } from "../core/execution-timing.ts";
@@ -46,11 +47,11 @@ import { createConnectionRoutes } from "./api/connection-routes.ts";
 import { createConsoleCatalogRoutes } from "./api/console-catalog-routes.ts";
 import { createConsoleOAuthRoutes } from "./api/console-oauth-routes.ts";
 import { createCustomMcpRoutes } from "./api/custom-mcp-routes.ts";
-import { createDocsRoutes, loadDocsHandler } from "./api/docs-routes.ts";
+import { createDocsRoutes } from "./api/docs-routes.ts";
 import { createEventVerificationRoutes } from "./api/event-verification-routes.ts";
 import { HttpRequestError, internalError, jsonError, notFound } from "./api/http-utils.ts";
 import { createMarketplaceRoutes } from "./api/marketplace-routes.ts";
-import { createMcpRoutes, loadMcpModule } from "./api/mcp-routes.ts";
+import { createMcpRoutes } from "./api/mcp-routes.ts";
 import { createOAuthClientRoutes } from "./api/oauth-client-routes.ts";
 import { createPolicyRoutes } from "./api/policy-routes.ts";
 import { createPolicySnapshotProvider } from "./api/policy-snapshot.ts";
@@ -71,22 +72,13 @@ import { createOAuthRoutes } from "./oauth/routes.ts";
 import { ProxyRunner } from "./proxy/proxy-runner.ts";
 
 /**
- * Import and evaluate the modules the /mcp and /docs routes defer to their first request. The Node server never
- * calls this, so its startup graph stays small; Cloudflare Workers call it at app creation so an isolate keeps
- * paying module evaluation up front rather than on its first MCP or docs request.
- */
-export async function preloadOptionalServerModules(): Promise<void> {
-  await Promise.all([loadMcpModule(), loadDocsHandler()]);
-}
-
-/**
  * Dependencies required to construct the local connector server.
  */
 export interface IConnectServerOptions {
   customMcp?: CustomMcpService;
   network?: ProviderNetworkPolicy;
   providerHttpDispatch?: ProviderHttpDispatchOptions;
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   /** Public origin of this runtime, used for the HTTP request examples in Action guides. */
   publicOrigin: string;
   providerLoader: IProviderLoader;
@@ -148,7 +140,11 @@ export class ConnectServer {
 
   constructor(options: IConnectServerOptions) {
     this.options = options;
-    this.actionSearch = options.actionSearch ?? createActionSearchIndexProvider(options.catalog.actions);
+    this.actionSearch = options.actionSearch ?? {
+      async get(service) {
+        return catalogSearch(await selectCatalog(options.catalog, service ? [service] : undefined)).get();
+      },
+    };
     this.actionPolicy = options.actionPolicy ?? new ActionPolicyService();
     this.proxyRunner = new ProxyRunner({
       network: options.network,
@@ -221,6 +217,7 @@ export class ConnectServer {
       app.use("/api/*", compress());
     }
     app.use("*", createLocalAuthMiddleware(auth));
+    app.get("/v1/health", (context) => writeRuntimeSuccess(context, { ok: true, runtime: "oomol-connect" }));
     const customMcp = this.options.customMcp;
     if (customMcp) {
       app.use("*", async (_context, next) => customMcp.catalog.withSnapshot(next));
@@ -244,8 +241,6 @@ export class ConnectServer {
     );
 
     // Health and runtime discovery / execution endpoints
-    app.get("/v1/health", (context) => writeRuntimeSuccess(context, { ok: true, runtime: "oomol-connect" }));
-
     app.route(
       "/v1",
       createRuntimeCatalogRoutes({

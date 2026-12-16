@@ -1,4 +1,4 @@
-import type { CatalogStore, RuntimeActionDefinition } from "../../catalog-store.ts";
+import type { CatalogSource, RuntimeActionDefinition } from "../../catalog-store.ts";
 import type { ConnectionService } from "../../connection-service.ts";
 import type { ActionSearchDocument, ActionSearchIndexProvider } from "../../core/action-search.ts";
 import type { OAuthClientConfigService } from "../../oauth/oauth-client-config-service.ts";
@@ -6,6 +6,8 @@ import type { SaasProjectService } from "../../saas/saas-project-service.ts";
 import type { Context } from "hono";
 
 import { Hono } from "hono";
+import { localizeProvider } from "../../catalog-localization/localization.ts";
+import { selectCatalog } from "../../catalog-store.ts";
 import { DEFAULT_ACTION_SEARCH_LIMIT, searchActions } from "../../core/action-search.ts";
 import { optionalString } from "../../core/cast.ts";
 import { readRuntimeGrant } from "./auth.ts";
@@ -91,7 +93,7 @@ export function readSearchQuery(context: Context, defaultLimit: number = DEFAULT
 }
 
 export interface RuntimeCatalogRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   connections: ConnectionService;
   actionSearch: ActionSearchIndexProvider;
   oauthClientConfigs: OAuthClientConfigService;
@@ -128,8 +130,9 @@ export function createRuntimeCatalogRoutes({
   app.get("/providers/:service/setup", async (context) => {
     const service = context.req.param("service");
     const locale = catalogLocale(context);
-    const provider = catalog.getProviderDisplay(locale).providers.find((p) => p.service === service);
-    if (!provider) return writeRuntimeFailure(context, unknownServiceFailure(service));
+    const header = catalog.providers.find((entry) => entry.service === service);
+    if (!header) return writeRuntimeFailure(context, unknownServiceFailure(service));
+    const provider = localizeProvider(header, locale);
     let oauth = provider.auth.some((auth) => auth.type === "oauth2")
       ? await oauthClientConfigs.getSummary(service)
       : undefined;
@@ -164,26 +167,27 @@ export function createRuntimeCatalogRoutes({
   app.get("/providers", (context) => {
     const services = context.req.queries("service") ?? [];
     const query = optionalString(context.req.query("q"))?.toLowerCase();
-    const providers = catalog.getProviderDisplay(catalogLocale(context)).providers.filter((provider) => {
-      if (services.length > 0 && !services.includes(provider.service)) {
-        return false;
-      }
-      if (!query) {
-        return true;
-      }
+    const locale = catalogLocale(context);
+    const providers = catalog.providers
+      .filter((provider) => !services.length || services.includes(provider.service))
+      .map((provider) => localizeProvider(provider, locale))
+      .filter((provider) => {
+        if (!query) {
+          return true;
+        }
 
-      return [
-        provider.service,
-        provider.displayName,
-        provider.categories.join(" "),
-        Object.values(provider.categoryDisplayNames ?? {}).join(" "),
-        provider.scenario,
-        provider.authTypes.join(" "),
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(query);
-    });
+        return [
+          provider.service,
+          provider.displayName,
+          provider.categories.join(" "),
+          Object.values(provider.categoryDisplayNames ?? {}).join(" "),
+          provider.scenario,
+          provider.authTypes.join(" "),
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(query);
+      });
 
     return writeRuntimeSuccess(context, providers.map(serializeRuntimeProvider));
   });
@@ -191,12 +195,15 @@ export function createRuntimeCatalogRoutes({
   app.get("/actions", async (context) => {
     const service = optionalString(context.req.query("service"));
     if (!service) {
-      const services = [...new Set(catalog.actions.map((action) => action.service))];
+      const services = catalog.providers
+        .filter((provider) => provider.execution.actionCount > 0)
+        .map((provider) => provider.service);
       return writeRuntimeSuccess(context, services.map(serializeRuntimeActionService));
     }
 
-    const actions = catalog.actions.filter((action) => action.service === service);
-    const definitions = await Promise.all(actions.map((action) => catalog.getAction(action.id)));
+    const view = await selectCatalog(catalog, [service]);
+    const actions = view.actions.filter((action) => action.service === service);
+    const definitions = await Promise.all(actions.map((action) => view.getAction(action.id)));
     const results = [];
     for (const [index, definition] of definitions.entries()) {
       if (!definition) return writeRuntimeFailure(context, unknownActionFailure(actions[index]!.id));
@@ -215,7 +222,7 @@ export function createRuntimeCatalogRoutes({
       });
     }
 
-    const index = await actionSearch.get();
+    const index = await actionSearch.get(query.service);
     const results = searchActions(index, query.q, {
       service: query.service,
       limit: query.limit,

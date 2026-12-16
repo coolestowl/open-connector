@@ -19,6 +19,7 @@ import worker, { createCloudflareWorker } from "./cloudflare.ts";
 import { createWorkerSecretCodec } from "./secrets/worker-secret-codec.ts";
 import { D1RuntimeDatabase } from "./storage/d1/runtime-store.ts";
 import { SqliteD1Database } from "./storage/d1/test-database.ts";
+import { RuntimeTokenService } from "./storage/runtime-token-service.ts";
 
 const provider = {
   service: "example",
@@ -30,6 +31,91 @@ const provider = {
 };
 
 describe("cloudflare worker", () => {
+  it("skips catalog I/O on health checks and failed authentication", async () => {
+    const hosted = createCloudflareWorker();
+    const fetch = vi.fn(async () => new Response("unexpected catalog read", { status: 500 }));
+    const env = { ...createEnv(), ASSETS: { fetch }, OOMOL_CONNECT_RUNTIME_TOKEN: "test-key" };
+    const request = (path: string, token: string) =>
+      hosted.fetch(
+        new Request(`https://health.example.com${path}`, { headers: { authorization: `Bearer ${token}` } }),
+        env,
+        createExecutionContext(),
+      );
+    expect((await request("/health", "")).status).toBe(200);
+    expect((await request("/v1/health", "test-key")).status).toBe(200);
+    expect((await request("/v1/actions/example.ping", "wrong")).status).toBe(401);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shares metadata across keys while keeping MCP discovery scoped to the current grant", async () => {
+    const binding = new SqliteD1Database();
+    const hosted = createCloudflareWorker();
+    const database = new D1RuntimeDatabase(binding, { secretCodec: await createWorkerSecretCodec(undefined) });
+    const tokens = new RuntimeTokenService(database.runtimeTokenStore);
+    const paths: string[] = [];
+    const services = ["github", "slack"];
+    const assets = memoryAssets({
+      "/catalog/index.json": {
+        version: 2,
+        providerCount: 2,
+        chunks: [],
+        providers: services.map((service) => ({ ...provider, service, displayName: service, actionCount: 1 })),
+      },
+      ...Object.fromEntries(
+        services.map((service) => [
+          `/catalog/metadata/${service}.json`,
+          [
+            {
+              service,
+              id: `${service}.ping`,
+              name: "ping",
+              description: "Ping service",
+              requiredScopes: [],
+              providerPermissions: [],
+            },
+          ],
+        ]),
+      ),
+    });
+    const env = {
+      ...createEnv(),
+      DB: binding,
+      ASSETS: {
+        async fetch(request: Request) {
+          paths.push(new URL(request.url).pathname);
+          return assets.fetch(request);
+        },
+      },
+    };
+    try {
+      for (const service of ["github", "slack", "github"]) {
+        const { token } = await tokens.createToken(service, {
+          allowedActions: [`${service}.*`],
+          blockedActions: [],
+          allowedProxies: [],
+        });
+        const client = new Client({ name: "discovery", version: "1" });
+        try {
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL("https://discovery.example.com/mcp"), {
+              fetch: (input, init) => hosted.fetch(new Request(input, init), env, createExecutionContext()),
+              requestInit: { headers: { authorization: `Bearer ${token}` } },
+            }),
+          );
+          const apps = await client.callTool({ name: "list_apps", arguments: {} });
+          expect(apps.structuredContent).toMatchObject({ ok: true, data: [{ service }] });
+          const matches = await client.callTool({ name: "search_actions", arguments: { query: "ping" } });
+          expect(matches.structuredContent).toMatchObject({ ok: true, data: [{ id: `${service}.ping` }] });
+        } finally {
+          await client.close();
+        }
+      }
+      expect(paths).toEqual(["/catalog/index.json", "/catalog/metadata/github.json", "/catalog/metadata/slack.json"]);
+    } finally {
+      binding.close();
+    }
+  });
+
   it("keeps MCP output modes separate in the application cache", async () => {
     vi.spyOn(console, "info").mockImplementation(() => {});
     const binding = new SqliteD1Database();
@@ -75,19 +161,19 @@ describe("cloudflare worker", () => {
       policies.push(getProviderNetworkPolicy());
     });
     const env = createEnv();
-    const fetchHealth = (network: Partial<CloudflareEnv>) =>
+    const fetchMarketplace = (network: Partial<CloudflareEnv>) =>
       worker.fetch(
-        new Request("https://network-policy.example.com/health"),
+        new Request("https://network-policy.example.com/api/marketplace"),
         { ...env, ...network },
         createExecutionContext(),
       );
-    await fetchHealth({ OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "true" });
-    await fetchHealth({ OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "false" });
-    await fetchHealth({
+    await fetchMarketplace({ OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "true" });
+    await fetchMarketplace({ OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "false" });
+    await fetchMarketplace({
       OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "false",
       OOMOL_CONNECT_EGRESS_TRUSTED_HOSTS: "api.example.com",
     });
-    const response = await fetchHealth({
+    const response = await fetchMarketplace({
       OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK: "false",
       OOMOL_CONNECT_EGRESS_TRUSTED_HOSTS: "api.example.com",
     });
@@ -122,7 +208,7 @@ describe("cloudflare worker", () => {
     vi.restoreAllMocks();
   });
 
-  it("deduplicates concurrent app creation and retries after a transient catalog failure", async () => {
+  it("deduplicates concurrent catalog loads and retries after a transient failure", async () => {
     // The app and catalog caches live in module state, so this test needs an isolate of its own:
     // the shared `worker` above has already cached a healthy catalog. The reimported copy also
     // gets a fresh `guarded-fetch` module, which `vitest.setup.ts` no longer holds off real DNS —
@@ -145,18 +231,13 @@ describe("cloudflare worker", () => {
       ASSETS: assets,
     };
     const request = (): Request => new Request("https://catalog-retry.example.com/api/auth/session");
-    const failures = await Promise.allSettled([
+    const failures = await Promise.all([
       isolatedWorker.fetch(request(), env, createExecutionContext()),
       isolatedWorker.fetch(request(), env, createExecutionContext()),
     ]);
 
     for (const failure of failures) {
-      expect(failure).toMatchObject({
-        status: "rejected",
-        reason: {
-          message: "Cloudflare asset catalog request failed: /catalog/index.json returned 500",
-        },
-      });
+      expect(failure.status).toBe(500);
     }
     expect(indexAttempts).toBe(1);
 

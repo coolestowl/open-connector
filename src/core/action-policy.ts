@@ -118,6 +118,23 @@ export class ActionPolicySnapshot {
     }
   }
 
+  /** Conservative discovery candidates. Individual actions still require evaluate(). */
+  candidateServices(service?: string): string[] | undefined {
+    let candidates = service === undefined ? undefined : new Set([service]);
+    for (const layer of this.layers) {
+      if (layer.blockedActions.some((rule) => rule.pattern === "*")) return [];
+      if (!layer.allowedActions.length || layer.allowedActions.some((rule) => rule.pattern === "*")) continue;
+      const allowed = new Set(layer.allowedActions.map((rule) => rule.pattern.split(".", 1)[0]!));
+      candidates = candidates ? new Set([...candidates].filter((name) => allowed.has(name))) : allowed;
+    }
+    return (
+      candidates &&
+      [...candidates].filter(
+        (name) => !this.layers.some((layer) => layer.blockedActions.some((rule) => rule.pattern === `${name}.*`)),
+      )
+    );
+  }
+
   evaluate(action: Pick<ActionDefinition, "id">): ActionPolicyDecision {
     for (const layer of this.layers) {
       const blocked = layer.blockedActions.find((rule) => rule.matches(action.id));

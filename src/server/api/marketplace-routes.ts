@@ -24,7 +24,10 @@ function writeMarketplaceError(context: Context, error: MarketplaceError): Respo
 export function createMarketplaceRoutes({ marketplace }: MarketplaceRoutesOptions): Hono {
   const app = new Hono();
 
-  app.get("/marketplace", (context) => context.json(marketplace.getState()));
+  app.get("/marketplace", async (context) => {
+    await marketplace.ensureInitialized();
+    return context.json(marketplace.getState());
+  });
 
   app.get("/marketplace/discovery", async (context) => {
     try {
@@ -36,6 +39,7 @@ export function createMarketplaceRoutes({ marketplace }: MarketplaceRoutesOption
   });
 
   const configureMarketplace = async (context: Context): Promise<Response> => {
+    await marketplace.ensureInitialized();
     const body = await readJsonBody(context);
     const input: MarketplaceConfigInput = {
       discoveryUrl: optionalString(body.discoveryUrl),
@@ -54,13 +58,18 @@ export function createMarketplaceRoutes({ marketplace }: MarketplaceRoutesOption
   app.patch("/marketplace", configureMarketplace);
 
   app.delete("/marketplace", async (context) => {
+    await marketplace.ensureInitialized();
     await marketplace.remove();
     return context.json(marketplace.getState());
   });
 
-  app.get("/provider-preferences", async (context) => context.json(await marketplace.listProviderPreferences()));
+  app.get("/provider-preferences", async (context) => {
+    await marketplace.ensureInitialized();
+    return context.json(await marketplace.listProviderPreferences());
+  });
 
   app.patch("/provider-preferences/:service", async (context) => {
+    await marketplace.ensureInitialized();
     const service = context.req.param("service");
     const body = await readJsonBody(context);
     if (typeof body.enabled !== "boolean") {

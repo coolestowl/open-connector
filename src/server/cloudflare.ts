@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
 import type { CustomProvider } from "../provider.ts";
 import type { AssetsBinding, KVNamespaceBinding, R2BucketBinding } from "./cloudflare/cloudflare-bindings.ts";
 import type { CloudflareEnv } from "./cloudflare/cloudflare-env.ts";
@@ -20,7 +20,6 @@ import { DEFAULT_OAUTH_CLOSE_DELAY_SECONDS, parseOAuthResultOrigins } from "./ap
 import { loadCatalogFromAssets } from "./cloudflare/catalog-assets.ts";
 import { readNonNegativeInteger, readPositiveInteger, resolvePublicOrigin } from "./cloudflare/cloudflare-env.ts";
 import { createConnectApp } from "./connect-app.ts";
-import { preloadOptionalServerModules } from "./connect-server.ts";
 import { registerCustomProviders } from "./custom-providers.ts";
 import { KVTransitFileService } from "./files/kv-transit-files.ts";
 import { R2TransitFileService } from "./files/r2-transit-files.ts";
@@ -62,7 +61,7 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
     bundledServices: [...Object.keys(executorModules), ...excludedServices],
     customProviders,
   });
-  const catalogCache = new PromiseCache<CatalogStore>();
+  const catalogCache = new PromiseCache<CatalogSource>();
   const appCache = new PromiseCache<ConnectApp>();
   const mcpOAuthCache = new PromiseCache<McpOAuthHandler>();
 
@@ -82,10 +81,6 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
     if (!assets) {
       throw new Error("Cloudflare ASSETS binding is required to load the catalog");
     }
-    // The Node server defers the MCP and docs modules to their first request so its startup graph stays small.
-    // Workers keep paying their evaluation here, at app creation, so the first /mcp or /docs request of an isolate
-    // is served the same way as every later one.
-    await preloadOptionalServerModules();
     const secretCodec = await createSecretCodec(env.OOMOL_CONNECT_ENCRYPTION_KEY);
     return await createConnectApp({
       customProviderServices: customProviders.map((provider) => provider.definition.service),
@@ -93,7 +88,7 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
         allowPrivateNetwork: parsePrivateNetworkAccessFlag(env.OOMOL_CONNECT_ALLOW_PRIVATE_NETWORK),
         trustedHosts: parseEgressTrustedHosts(env.OOMOL_CONNECT_EGRESS_TRUSTED_HOSTS),
       },
-      catalog: await loadCatalogOnce(assets),
+      catalog: () => loadCatalogOnce(assets),
       providerLoader: new ProviderLoader(modules),
       runtimeDatabase: new D1RuntimeDatabase(env.DB, {
         secretCodec,
@@ -157,7 +152,7 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
     });
   }
 
-  function loadCatalogOnce(assets: AssetsBinding): Promise<CatalogStore> {
+  function loadCatalogOnce(assets: AssetsBinding): Promise<CatalogSource> {
     // The catalog depends only on the assets binding, which is fixed for the isolate, so one slot
     // under a constant key covers every request.
     return catalogCache.get("", () =>
@@ -185,10 +180,10 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
       const triggerCleanup = async () => {
         if (!(await database.triggerStore.listFlowTriggersForMaintenance(Date.now(), 1)).length) return;
         const origin = env.OOMOL_CONNECT_ORIGIN ?? "https://connector.invalid";
-        const { triggerMaintenance } = await appCache.get(createCacheKey(env, origin), () =>
+        const { triggerMaintenance, withCatalog } = await appCache.get(createCacheKey(env, origin), () =>
           createCloudflareApp(env, origin),
         );
-        await triggerMaintenance.run();
+        await withCatalog(() => triggerMaintenance.run());
       };
       ctx.waitUntil(Promise.all([cleanup.run(), triggerCleanup()]).then(() => undefined));
     },
