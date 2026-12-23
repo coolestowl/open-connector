@@ -1,4 +1,4 @@
-import type { CatalogStore, RuntimeActionDefinition, RuntimeActionSummary } from "./catalog-store.ts";
+import type { CatalogSource, RuntimeActionDefinition, RuntimeActionSummary } from "./catalog-store.ts";
 import type { ConnectionService, ConnectionSummary } from "./connection-service.ts";
 import type { ActionPolicyDecision, ActionPolicySnapshot } from "./core/action-policy.ts";
 import type { ActionSearchIndexProvider } from "./core/action-search.ts";
@@ -17,8 +17,10 @@ import {
   ResourceNotFoundError,
 } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
+import { catalogSearch } from "./catalog-search.ts";
+import { getActionSummary, selectCatalog } from "./catalog-store.ts";
 import { ConnectionError } from "./connection-error.ts";
-import { createActionSearchIndexProvider, searchActions as searchActionIndex } from "./core/action-search.ts";
+import { searchActions as searchActionIndex } from "./core/action-search.ts";
 import {
   CustomMcpResourceAccessError,
   listCustomMcpResourceTemplates,
@@ -32,7 +34,7 @@ import { renderActionMarkdown } from "./server/api/action-markdown.ts";
  * Dependencies required by the local MCP server.
  */
 export interface IMcpServerOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   connections: ConnectionService;
   actions: ActionRunner;
   actionSearch?: ActionSearchIndexProvider;
@@ -346,7 +348,8 @@ async function listApps(options: IMcpServerOptions, input: McpAppsInput): Promis
   const offset = Number(input.cursor ?? 0);
   const data: McpAppSummary[] = [];
   let matched = 0;
-  for (const provider of options.catalog.providers) {
+  const catalog = await selectCatalog(options.catalog, policy.candidateServices());
+  for (const provider of catalog.providers) {
     if (
       query &&
       ![provider.service, provider.displayName, ...provider.categories].some((value) =>
@@ -369,16 +372,18 @@ async function searchActions(options: IMcpServerOptions, input: McpSearchInput):
   } catch {
     return errorPayload("internal_error", "Runtime policy is unavailable.");
   }
-  const actionSearch = options.actionSearch ?? createActionSearchIndexProvider(options.catalog.actions);
+  const services = policy.candidateServices(input.service);
+  const catalog = await selectCatalog(options.catalog, services);
+  const actionSearch = services === undefined && options.actionSearch ? options.actionSearch : catalogSearch(catalog);
   // Search metadata only; permission filtering must precede the result limit.
   const matches = searchActionIndex(await actionSearch.get(), input.query, {
     service: input.service,
     limit: input.limit,
-    acceptsAction: (id) => options.catalog.actionsById.has(id) && policy.evaluate({ id }).allowed,
+    acceptsAction: (id) => catalog.actionsById.has(id) && policy.evaluate({ id }).allowed,
   });
   const selected: RuntimeActionSummary[] = [];
   for (const match of matches) {
-    const action = options.catalog.actionsById.get(match.id);
+    const action = catalog.actionsById.get(match.id);
     if (action) selected.push(action);
   }
   try {
@@ -458,7 +463,7 @@ async function executeAction(
   redactInputPaths: string[] | undefined,
   connectionName: string | undefined,
 ): Promise<ToolPayload> {
-  const action = options.catalog.actionsById.get(actionId);
+  const action = await getActionSummary(options.catalog, actionId);
   if (!action) {
     return errorPayload("unknown_action", `Unknown action: ${actionId}`);
   }

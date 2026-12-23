@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
 import type { OAuth2AuthDefinition, OAuthClientConfigFieldDefinition } from "../core/types.ts";
 import type { EnvironmentOAuthClient } from "./oauth-client-config-environment.ts";
 
@@ -71,7 +71,7 @@ export interface OAuthClientConfigSummary {
 }
 
 export interface OAuthClientConfigServiceOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   origin: string;
   store: IOAuthClientConfigStore;
   isCustomClientConfigAvailable?: (service: string) => boolean;
@@ -101,7 +101,7 @@ export interface IOAuthClientConfigStore {
 export class OAuthClientConfigService {
   private static readonly callbackPath = "/oauth/callback";
 
-  private readonly catalog: CatalogStore;
+  private readonly catalog: CatalogSource;
   private readonly origin: string;
   private readonly store: IOAuthClientConfigStore;
   private readonly isCustomClientConfigAvailable: (service: string) => boolean;

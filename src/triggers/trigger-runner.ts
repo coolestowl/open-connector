@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
 import type { ConnectionService } from "../connection-service.ts";
 import type { ActionPolicySnapshot } from "../core/action-policy.ts";
 import type { RuntimeExecutionOptions } from "../core/runtime-execution.ts";
@@ -30,7 +30,7 @@ import { executeSubscription, executeSubscriptionOperation } from "./subscriptio
 
 interface TriggerRunnerOptions extends RuntimeExecutionOptions {
   oauthClientConfigs?: Pick<OAuthClientConfigService, "getConfig">;
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   providerLoader: IProviderLoader;
   connections: ConnectionService;
   store: TriggerStore;

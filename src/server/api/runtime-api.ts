@@ -1,5 +1,5 @@
 import type { CatalogLocale } from "../../catalog-localization/localization.ts";
-import type { RuntimeActionDefinition, RuntimeProviderDefinition } from "../../catalog-store.ts";
+import type { RuntimeActionDefinition, ProviderHeader } from "../../catalog-store.ts";
 import type { ConnectionError } from "../../connection-error.ts";
 import type { ConnectionSummary, ManagedConnectionSummary } from "../../connection-service.ts";
 import type { ExecutionFailureKind } from "../../core/execution-error.ts";
@@ -113,7 +113,7 @@ export type RuntimeActionHttpResult =
   | { status: RuntimeStatus; body: RuntimeFailureEnvelope };
 
 export function serializeRuntimeProvider(
-  provider: RuntimeProviderDefinition & { categoryDisplayNames?: Record<string, string> },
+  provider: ProviderHeader & { categoryDisplayNames?: Record<string, string> },
 ): RuntimeProviderMetadata {
   return {
     service: provider.service,
@@ -421,7 +421,7 @@ interface RuntimeOAuthClientSetup {
 }
 
 export function serializeRuntimeProviderSetup(
-  provider: RuntimeProviderDefinition,
+  provider: ProviderHeader,
   oauth?: Pick<
     OAuthClientConfigSummary,
     "configured" | "customClientAvailable" | "expectedRedirectUri" | "missingFields"
@@ -443,7 +443,7 @@ export function serializeRuntimeProviderSetup(
 }
 
 export function serializeRuntimeTriggerPermissions(
-  provider: RuntimeProviderDefinition,
+  provider: ProviderHeader,
 ): (TriggerPermission & { requiredScopes: readonly string[] })[] {
   return (provider.triggerPermissions ?? []).map((permission) => ({
     ...permission,

@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
 import type { ActionPolicyService } from "../core/action-policy.ts";
 import type { ProviderHttpDispatchOptions } from "../core/provider-http-dispatch.ts";
 import type { ProviderNetworkPolicy } from "../core/provider-network-policy.ts";
@@ -20,7 +20,10 @@ import { CustomMcpCatalog } from "../custom-mcp/catalog.ts";
 import { CustomMcpLoader } from "../custom-mcp/loader.ts";
 import { CustomMcpService } from "../custom-mcp/service.ts";
 import { MarketplaceService } from "../marketplace/marketplace-service.ts";
-import { readOAuthClientEnvironment } from "../oauth/oauth-client-config-environment.ts";
+import {
+  listOAuthClientEnvironmentVariables,
+  readOAuthClientEnvironment,
+} from "../oauth/oauth-client-config-environment.ts";
 import { OAuthClientConfigService } from "../oauth/oauth-client-config-service.ts";
 import { OAuthCredentialRefreshService } from "../oauth/oauth-credential-refresh-service.ts";
 import { OAuthFlowService } from "../oauth/oauth-flow-service.ts";
@@ -42,7 +45,7 @@ import { RuntimeTokenService } from "./storage/runtime-token-service.ts";
 
 export interface ConnectAppOptions {
   network?: ProviderNetworkPolicy;
-  catalog: CatalogStore;
+  catalog: CatalogSource | (() => Promise<CatalogSource>);
   /** Services registered through `customProviders`; a stored custom MCP provider must not reuse one. */
   customProviderServices?: readonly string[];
   providerLoader: IProviderLoader;
@@ -87,6 +90,7 @@ export interface ConnectAppOptions {
 }
 
 export interface ConnectApp {
+  withCatalog<T>(run: () => Promise<T>): Promise<T>;
   saasCleanup: SaasCleanupService;
   triggerMaintenance: TriggerMaintenance;
   app: Hono;
@@ -96,7 +100,7 @@ export interface ConnectApp {
 export async function createConnectApp(options: ConnectAppOptions): Promise<ConnectApp> {
   await assertNoCustomMcpOverlap(options.runtimeDatabase.customMcpStore, options.customProviderServices ?? []);
   const catalog = new CustomMcpCatalog(options.catalog, options.runtimeDatabase.customMcpStore);
-  await catalog.refresh();
+  if (typeof options.catalog !== "function") await catalog.refresh();
   const providerLoader = new CustomMcpLoader(options.providerLoader, catalog);
   const network = Object.freeze({
     allowPrivateNetwork: options.network?.allowPrivateNetwork ?? false,
@@ -121,11 +125,12 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
     store: options.runtimeDatabase.marketplaceStore,
     secretCodec: options.secretCodec,
   });
-  await withRuntimeExecution(
-    { network, providerHttpDispatch: options.providerHttpDispatch },
-    { operation: "runtime" },
-    () => marketplace.initialize(),
-  );
+  if (typeof options.catalog !== "function")
+    await withRuntimeExecution(
+      { network, providerHttpDispatch: options.providerHttpDispatch },
+      { operation: "runtime" },
+      () => marketplace.ensureInitialized(),
+    );
   const runtimeTokens = new RuntimeTokenService(options.runtimeDatabase.runtimeTokenStore, options.logger);
   const hasStoredRuntimeTokens = (): Promise<boolean> => options.runtimeDatabase.runtimeTokenStore.hasAny();
   const oauthConfig = options.oauth?.enabled
@@ -152,12 +157,19 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
   const allowedCustomOAuth = new Set(options.allowedCustomOAuth);
   const isCustomClientConfigAllowed = (service: string): boolean =>
     allowedCustomOAuth.has("*") || allowedCustomOAuth.has(service) || catalog.getRecord(service) !== undefined;
+  const environment = options.oauthClientEnvironment ?? {};
+  const environmentCatalog =
+    typeof options.catalog !== "function"
+      ? options.catalog
+      : listOAuthClientEnvironmentVariables(environment).length
+        ? await options.catalog()
+        : undefined;
   const oauthClientConfigs = new OAuthClientConfigService({
     catalog,
     origin: options.publicOrigin,
     store: options.runtimeDatabase.oauthClientConfigStore,
     isCustomClientConfigAvailable: (service) => options.secretCodec.encrypted && isCustomClientConfigAllowed(service),
-    environmentClients: readOAuthClientEnvironment(options.oauthClientEnvironment ?? {}, options.catalog.providers),
+    environmentClients: environmentCatalog ? readOAuthClientEnvironment(environment, environmentCatalog.providers) : [],
   });
   const customMcp = new CustomMcpService({
     catalog,
@@ -210,6 +222,7 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
     logger: options.logger,
   });
   return {
+    withCatalog: (run) => catalog.withSnapshot(run),
     triggerMaintenance,
     saasCleanup: new SaasCleanupService({
       network,
@@ -221,7 +234,6 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
     }),
     app: new ConnectServer({
       customMcp,
-      actionSearch: { get: () => catalog.getSearchIndex() },
       network,
       providerHttpDispatch: options.providerHttpDispatch,
       catalog,

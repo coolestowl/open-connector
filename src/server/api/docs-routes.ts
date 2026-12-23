@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { MiddlewareHandler } from "hono";
 
 import { Hono } from "hono";
@@ -8,7 +8,7 @@ import { PromiseCache } from "../../core/promise-cache.ts";
 const docsHandler = new PromiseCache<MiddlewareHandler>();
 
 /** The Scalar API reference is only rendered for /docs, so its package is loaded on demand. */
-export function loadDocsHandler(openapiUrl = "/openapi.json"): Promise<MiddlewareHandler> {
+function loadDocsHandler(openapiUrl = "/openapi.json"): Promise<MiddlewareHandler> {
   return docsHandler.get(openapiUrl, async () => {
     const { Scalar } = await import("@scalar/hono-api-reference");
     return Scalar({
@@ -28,7 +28,7 @@ export function loadDocsHandler(openapiUrl = "/openapi.json"): Promise<Middlewar
 }
 
 export interface DocsRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   publicOrigin: string;
   serveDocumentation?: boolean;
 }

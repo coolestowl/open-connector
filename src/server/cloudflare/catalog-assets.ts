@@ -1,24 +1,51 @@
-import type { CatalogStore, ExecutableActionOptions } from "../../catalog-store.ts";
-import type { ProviderDefinition } from "../../core/types.ts";
+import type {
+  CatalogSource,
+  CatalogStore,
+  DeferredCatalog,
+  CatalogProviderMetadata,
+  ProviderHeader,
+  ExecutableActionOptions,
+} from "../../catalog-store.ts";
+import type { ActionDefinition, ProviderDefinition } from "../../core/types.ts";
 import type { AssetsBinding } from "./cloudflare-bindings.ts";
 
-import { createCatalogStore, mergeCustomProviders, resolveExecutableActionIds } from "../../catalog-store.ts";
+import {
+  createCatalogStore,
+  createCatalogFromMetadata,
+  mergeCustomProviders,
+  resolveExecutableActionIds,
+  readAllActions,
+} from "../../catalog-store.ts";
+import { AsyncLru } from "../../core/async-lru.ts";
+import { PromiseCache } from "../../core/promise-cache.ts";
+import { isProviderId } from "../../core/provider-id.ts";
 
 const catalogIndexPath = "/catalog/index.json";
 const chunkNamePattern = /^apps-\d{4}\.json$/;
 const jsonContentTypePattern = /^application\/(?:[\w.+-]+\+)?json$/i;
+const maxIndividualMetadataReads = 32;
 
-interface CatalogAssetIndex {
-  version: 1;
+interface ChunkIndex {
   providerCount: number;
   chunks: string[];
 }
 
-export async function loadCatalogFromAssets(
-  assets: AssetsBinding,
-  options: ExecutableActionOptions & { customProviders?: readonly ProviderDefinition[] } = {},
-): Promise<CatalogStore> {
+export interface CatalogAssetIndex extends ChunkIndex {
+  version: 2;
+  providers: (Omit<ProviderHeader, "execution"> & { actionCount: number })[];
+}
+
+interface AssetOptions extends ExecutableActionOptions {
+  customProviders?: readonly ProviderDefinition[];
+}
+
+export async function loadCatalogFromAssets(assets: AssetsBinding, options: AssetOptions = {}): Promise<CatalogSource> {
   const index = parseCatalogIndex(await readJsonAsset(assets, catalogIndexPath), catalogIndexPath);
+  if (index.version === 2) return createAssetCatalog(assets, index, options);
+  return loadChunks(assets, index, options);
+}
+
+async function loadChunks(assets: AssetsBinding, index: ChunkIndex, options: AssetOptions): Promise<CatalogStore> {
   const chunks = await Promise.all(index.chunks.map((chunk) => requireProviderArrayAsset(assets, `/catalog/${chunk}`)));
   const providers = chunks.flat();
   if (providers.length !== index.providerCount) {
@@ -36,15 +63,127 @@ function createCatalog(providers: ProviderDefinition[], options: ExecutableActio
   });
 }
 
-function parseCatalogIndex(value: unknown, path: string): CatalogAssetIndex {
+type Summaries = CatalogProviderMetadata["actions"];
+type Schema = Pick<ActionDefinition, "id" | "inputSchema" | "outputSchema">;
+
+function createAssetCatalog(assets: AssetsBinding, index: CatalogAssetIndex, options: AssetOptions): DeferredCatalog {
+  const executableServices = new Set(options.executableServices);
+  const custom = createCatalog([...(options.customProviders ?? [])], options);
+  const directory = new Map<string, ProviderHeader>();
+  for (const { actionCount, ...header } of index.providers) {
+    const locallyExecutableActionCount = executableServices.has(header.service) ? actionCount : 0;
+    directory.set(header.service, {
+      ...header,
+      execution: {
+        actionCount,
+        locallyExecutableActionCount,
+        catalogOnlyActionCount: actionCount - locallyExecutableActionCount,
+      },
+    });
+  }
+  for (const provider of custom.providers) {
+    if (directory.has(provider.service))
+      throw new Error(`Provider service already exists in the catalog: ${provider.service}`);
+  }
+  const metadata = new AsyncLru<CatalogStore>(64);
+  const schemas = new AsyncLru<Map<string, Schema>>(16);
+  const global = new PromiseCache<CatalogStore>();
+  function withActions(service: string, rows: unknown): CatalogProviderMetadata {
+    const header = directory.get(service)!;
+    if (
+      !Array.isArray(rows) ||
+      rows.length !== header.execution.actionCount ||
+      rows.some(
+        (row) =>
+          !isRecord(row) ||
+          row.service !== service ||
+          typeof row.id !== "string" ||
+          !row.id.startsWith(`${service}.`) ||
+          "inputSchema" in row ||
+          "outputSchema" in row,
+      )
+    )
+      throw new Error(`Invalid action metadata for ${service}`);
+    return { ...header, actions: rows as Summaries };
+  }
+  async function readSchema(id: string): Promise<Schema> {
+    if (custom.actionsById.has(id)) return (await custom.getAction(id))!;
+    const service = id.split(".", 1)[0]!;
+    const actions = await schemas.get(service, async () => {
+      const rows = await readJsonAsset(assets, `/catalog/schemas/${service}.json`);
+      if (
+        !Array.isArray(rows) ||
+        rows.length !== directory.get(service)?.execution.actionCount ||
+        rows.some(
+          (row) =>
+            !isRecord(row) ||
+            typeof row.id !== "string" ||
+            !row.id.startsWith(`${service}.`) ||
+            !("inputSchema" in row) ||
+            !("outputSchema" in row),
+        )
+      )
+        throw new Error(`Invalid action schemas for ${service}`);
+      return new Map(rows.map((row: Schema) => [row.id, row]));
+    });
+    const schema = actions.get(id);
+    if (!schema) throw new Error(`Catalog action ${id} is missing from ${service}`);
+    return schema;
+  }
+  function build(providers: CatalogProviderMetadata[]): CatalogStore {
+    return createCatalogFromMetadata(providers, readSchema, {
+      executableActionIds: resolveExecutableActionIds(providers, { ...options, executableServices }),
+    });
+  }
+  async function select(services?: readonly string[]): Promise<CatalogStore> {
+    const selected = services && [...new Set(services)].filter((service) => directory.has(service));
+    if (!selected || selected.length > maxIndividualMetadataReads)
+      return global.get("", async () => {
+        const rows = await readJsonAsset(assets, "/catalog/metadata.json");
+        if (!Array.isArray(rows) || rows.length !== index.providers.length)
+          throw new Error("Invalid Cloudflare catalog metadata");
+        return build([
+          ...index.providers.map(({ service }, position) => withActions(service, rows[position])),
+          ...custom.providers,
+        ]);
+      });
+    const catalogs = await Promise.all(
+      selected.map((service) =>
+        metadata.get(service, async () =>
+          build([withActions(service, await readJsonAsset(assets, `/catalog/metadata/${service}.json`))]),
+        ),
+      ),
+    );
+    const extra = custom.providers.filter((provider) => services?.includes(provider.service));
+    if (catalogs.length === 1 && !extra.length) return catalogs[0]!;
+    return build([...catalogs.flatMap((catalog) => catalog.providers), ...extra]);
+  }
+  return {
+    providers: [...directory.values(), ...custom.providers].sort((left, right) =>
+      left.service.localeCompare(right.service),
+    ),
+    select,
+    async getAction(id) {
+      return (await select([id.split(".", 1)[0]!])).getAction(id);
+    },
+    async allActions() {
+      return readAllActions(await loadChunks(assets, index, options));
+    },
+  };
+}
+
+function parseCatalogIndex(value: unknown, path: string): CatalogAssetIndex | (ChunkIndex & { version: 1 }) {
   if (!isRecord(value)) {
     throw new Error(`Cloudflare asset catalog index must be an object: ${path}`);
   }
   const keys = Object.keys(value).sort();
-  if (keys.join(",") !== "chunks,providerCount,version") {
+  if (
+    keys.join(",") !== "chunks,providerCount,version" &&
+    !(value.version === 2 && keys.join(",") === "chunks,providerCount,providers,version")
+  ) {
     throw new Error("Cloudflare asset catalog index must contain only version, providerCount, and chunks");
   }
-  if (value.version !== 1) {
+  if (value.version !== 1 && !(value.version === 2 && Array.isArray(value.providers))) {
     throw new Error(`Unsupported Cloudflare asset catalog index version: ${String(value.version)}`);
   }
   if (
@@ -64,6 +203,23 @@ function parseCatalogIndex(value: unknown, path: string): CatalogAssetIndex {
     throw new Error("Cloudflare asset catalog index contains duplicate chunks");
   }
 
+  if (value.version === 2) {
+    const providers = value.providers as CatalogAssetIndex["providers"];
+    if (
+      providers.length !== value.providerCount ||
+      providers.some(
+        (provider) =>
+          !isRecord(provider) ||
+          typeof provider.service !== "string" ||
+          !isProviderId(provider.service) ||
+          !Number.isSafeInteger(provider.actionCount) ||
+          provider.actionCount < 0,
+      ) ||
+      new Set(providers.map((provider) => provider.service)).size !== providers.length
+    )
+      throw new Error("Invalid Cloudflare catalog provider directory");
+    return { version: 2, providers, providerCount: value.providerCount, chunks: value.chunks };
+  }
   return {
     version: 1,
     providerCount: value.providerCount,

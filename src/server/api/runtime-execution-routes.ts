@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { ActionPolicySnapshot } from "../../core/action-policy.ts";
 import type { ActionRunner } from "../actions/action-runner.ts";
 import type { ProxyRunner } from "../proxy/proxy-runner.ts";
@@ -8,6 +8,7 @@ import type { RuntimeActionHttpResult } from "./runtime-api.ts";
 import type { Context } from "hono";
 
 import { Hono } from "hono";
+import { getActionSummary } from "../../catalog-store.ts";
 import { ConnectionError } from "../../connection-error.ts";
 import { defaultConnectionName } from "../../connection-service.ts";
 import { optionalString } from "../../core/cast.ts";
@@ -33,7 +34,7 @@ import {
 } from "./runtime-api.ts";
 
 export interface RuntimeExecutionRoutesOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   actions: ActionRunner;
   idempotency: IIdempotencyStore;
   proxyRunner: ProxyRunner;
@@ -102,7 +103,7 @@ export function createRuntimeExecutionRoutes({
 
   app.post("/actions/:actionId", async (context) => {
     const actionId = context.req.param("actionId");
-    const action = catalog.actionsById.get(actionId);
+    const action = await getActionSummary(catalog, actionId);
     if (!action) {
       return writeRuntimeFailure(context, unknownActionFailure(actionId));
     }

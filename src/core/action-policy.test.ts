@@ -19,6 +19,23 @@ const workConnectionId = "22222222-2222-4222-8222-222222222222";
 const otherConnectionId = "33333333-3333-4333-8333-333333333333";
 
 describe("ActionPolicyService", () => {
+  it("narrows provider candidates across policy layers without granting individual actions", () => {
+    const deployment = new ActionPolicyService({
+      allowedActions: ["github.*", "slack.*"],
+      blockedActions: ["slack.*"],
+    });
+    const runtime = new ActionPolicyService({ allowedActions: ["*"] });
+    const policy = deployment.createSnapshot(runtime.rules, {
+      allowedActions: ["github.create_issue", "slack.*", "notion.*"],
+      blockedActions: [],
+      allowedProxies: [],
+    });
+    expect(policy.candidateServices()).toEqual(["github"]);
+    expect(policy.candidateServices("notion")).toEqual([]);
+    expect(policy.evaluate({ id: "github.other" }).allowed).toBe(false);
+    expect(runtime.createSnapshot().candidateServices()).toBeUndefined();
+    expect(new ActionPolicyService({ blockedActions: ["*"] }).createSnapshot().candidateServices()).toEqual([]);
+  });
   it("allows actions by default", () => {
     expect(new ActionPolicyService().createSnapshot().evaluate(action)).toEqual({ allowed: true, checks: [] });
   });

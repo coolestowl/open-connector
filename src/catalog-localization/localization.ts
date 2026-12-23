@@ -53,7 +53,7 @@ function localizeFields<T extends CredentialDefinition>(fields: T[], translation
 }
 
 /** Creates a display-only projection; action contracts and authentication mechanics retain their original values. */
-export function localizeProvider<T extends CatalogProviderMetadata>(
+export function localizeProvider<T extends Omit<CatalogProviderMetadata, "actions">>(
   provider: T,
   locale: CatalogLocale,
 ): T & { categoryDisplayNames?: Record<string, string> } {

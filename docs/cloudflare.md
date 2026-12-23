@@ -245,6 +245,27 @@ cleaned up automatically. Workers KV applies the configured TTL when each file i
 deletes it automatically. KV clamps `OOMOL_CONNECT_TRANSIT_FILE_TTL_SECONDS` to a minimum of 60
 seconds and `OOMOL_CONNECT_TRANSIT_FILE_MAX_BYTES` to a maximum of 25 MiB.
 
+## Catalog loading
+
+The Worker reads a provider directory from `ASSETS` on the first authenticated request that
+needs a catalog snapshot. Health checks skip the snapshot. Deployments with `OAUTH_<SERVICE>_*`
+variables also read the directory during setup to validate those variables.
+
+An action lookup reads its provider's action metadata. Execution reads the provider's schemas
+after the action policy check. Each isolate caches up to 64 provider metadata entries and 16
+schema files, shares concurrent reads and retries failed reads on the next request. These caches
+hold static definitions only. Each request still uses its own grants and connection scope.
+
+MCP discovery narrows searches using the deployment, runtime and token allowlists. Global
+searches and selections spanning more than 32 bundled providers use one combined metadata
+asset to bound the number of asset requests. Individual actions still pass through policy
+filtering before the result limit. The public `/v1` catalog keeps its existing discovery behavior.
+The console's `GET /api/actions` reads the full catalog in chunks because its response includes
+every schema.
+
+Use `npm run deploy:cloudflare` to publish the Worker and its matching assets together.
+Older version 1 indexes still load all chunks until the assets are regenerated.
+
 ## Selecting providers
 
 By default the Worker bundles every Workers-capable provider. esbuild bundles each provider the registry can import,

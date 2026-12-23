@@ -23,7 +23,7 @@ export interface ActionSearchOptions {
 }
 
 export interface ActionSearchIndexProvider {
-  get(): Promise<MiniSearch<ActionSearchDocument>>;
+  get(service?: string): Promise<MiniSearch<ActionSearchDocument>>;
 }
 
 const indexFields: readonly ActionSearchField[] = ["service", "name", "description"];
