@@ -1,7 +1,10 @@
-import type { CatalogStore } from "../catalog-store.ts";
+import type { CatalogSource } from "../catalog-store.ts";
+import type { WaitUntil } from "../core/promise-cache.ts";
 import type { ExecutionResult } from "../core/types.ts";
 import type { ISecretCodec } from "../server/secrets/secret-codec-core.ts";
 
+import { selectCatalog } from "../catalog-store.ts";
+import { PromiseCache } from "../core/promise-cache.ts";
 import {
   isFailureEnvelope,
   isSuccessEnvelope,
@@ -81,7 +84,8 @@ export interface MarketplaceState {
 }
 
 interface MarketplaceServiceOptions {
-  catalog: CatalogStore;
+  catalog: CatalogSource;
+  waitUntil?: WaitUntil;
   store: IMarketplaceStore;
   secretCodec: ISecretCodec;
   fetcher?: typeof fetch;
@@ -100,6 +104,7 @@ export class MarketplaceError extends Error {
 
 /** Owns the validated Marketplace configuration and current process snapshot. */
 export class MarketplaceService {
+  private readonly startup: PromiseCache<void>;
   private readonly options: MarketplaceServiceOptions;
   private snapshot?: MarketplaceSnapshot;
   private state: MarketplaceState = {
@@ -113,6 +118,11 @@ export class MarketplaceService {
 
   constructor(options: MarketplaceServiceOptions) {
     this.options = options;
+    this.startup = new PromiseCache(options.waitUntil);
+  }
+
+  ensureInitialized(): Promise<void> {
+    return this.startup.get("", () => this.initialize());
   }
 
   async initialize(): Promise<void> {
@@ -265,12 +275,14 @@ export class MarketplaceService {
   private async activate(discoveryUrl: string, apiKey: string): Promise<void> {
     const discovery = await this.discover(discoveryUrl);
     await this.validateApiKey(discoveryUrl, discovery.validate, apiKey);
-    const compatibleActions = new Set(
-      discovery.actions.filter((actionId) => this.options.catalog.actionsById.has(actionId)),
+    const catalog = await selectCatalog(
+      this.options.catalog,
+      discovery.actions.map((id) => id.split(".", 1)[0]!),
     );
+    const compatibleActions = new Set(discovery.actions.filter((actionId) => catalog.actionsById.has(actionId)));
     const actionsByService = new Map<string, Set<string>>();
     for (const actionId of compatibleActions) {
-      const service = this.options.catalog.actionsById.get(actionId)!.service;
+      const service = catalog.actionsById.get(actionId)!.service;
       const actions = actionsByService.get(service) ?? new Set<string>();
       actions.add(actionId);
       actionsByService.set(service, actions);

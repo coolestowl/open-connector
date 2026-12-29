@@ -35,7 +35,7 @@ describe("loadCatalogFromAssets", () => {
 
     expect(catalog.providers).toHaveLength(1);
     expect(catalog.providers[0]?.service).toBe("example");
-    expect(catalog.actionsById.get("example.ping")?.execution.locallyExecutable).toBe(true);
+    expect((await catalog.getAction("example.ping"))?.execution.locallyExecutable).toBe(true);
   });
 
   // The store sorts providers, so chunk order is not observable; what must be pinned is that every

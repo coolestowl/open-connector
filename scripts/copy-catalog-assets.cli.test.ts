@@ -22,7 +22,10 @@ describe("copy-catalog-assets CLI", () => {
       'export const executorModules = { alpha: () => {} }; export const excludedServices = ["bravo", "sftp"];',
     );
     for (const service of ["alpha", "bravo", "sftp"]) {
-      await writeFile(join(cwd, "catalog/apps", `${service}.json`), JSON.stringify({ service }));
+      await writeFile(
+        join(cwd, "catalog/apps", `${service}.json`),
+        JSON.stringify({ service, displayName: service, categories: [], actions: [] }),
+      );
     }
 
     const copy = (providers: string) =>
@@ -40,7 +43,9 @@ describe("copy-catalog-assets CLI", () => {
     expect(index.providerCount).toBe(1);
     const chunkPath = join(cwd, "dist/web/catalog/apps-0000.json");
     const chunk = await readFile(chunkPath, "utf8");
-    expect(JSON.parse(chunk)).toEqual([{ service: "alpha" }]);
+    expect(JSON.parse(chunk)).toEqual([{ service: "alpha", displayName: "alpha", categories: [], actions: [] }]);
+    expect(await readFile(join(cwd, "dist/web/catalog/metadata/alpha.json"), "utf8")).toBe("[]");
+    await expect(readFile(join(cwd, "dist/web/catalog/schemas/bravo.json"))).rejects.toMatchObject({ code: "ENOENT" });
 
     for (const unavailable of ["bravo", "sftp"]) {
       const rejected = copy(`alpha,${unavailable}`);

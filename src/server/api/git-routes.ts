@@ -1,4 +1,4 @@
-import type { CatalogStore } from "../../catalog-store.ts";
+import type { CatalogSource } from "../../catalog-store.ts";
 import type { ConnectionService } from "../../connection-service.ts";
 import type { RuntimeExecutionOptions } from "../../core/runtime-execution.ts";
 import type { RuntimeLogger } from "../../core/types.ts";
@@ -14,7 +14,7 @@ import { forwardGit, parseGitRequest } from "../git/smart-http.ts";
 
 interface GitOptions extends RuntimeExecutionOptions {
   logger?: RuntimeLogger;
-  catalog: CatalogStore;
+  catalog: CatalogSource;
   connections: ConnectionService;
   providerLoader: IProviderLoader;
 }

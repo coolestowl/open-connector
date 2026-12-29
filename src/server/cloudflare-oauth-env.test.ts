@@ -1,10 +1,12 @@
 import type { AssetsBinding, R2BucketBinding } from "./cloudflare/cloudflare-bindings.ts";
 import type { CloudflareEnv } from "./cloudflare/cloudflare-env.ts";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCloudflareWorker } from "./cloudflare.ts";
 import { createWorkerSecretCodec } from "./secrets/worker-secret-codec.ts";
 import { SqliteD1Database } from "./storage/d1/test-database.ts";
+
+vi.mock("cloudflare:workers", () => ({ waitUntil: vi.fn() }));
 
 const oauthApp = {
   service: "envapp",
