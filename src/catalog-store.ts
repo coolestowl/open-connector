@@ -43,6 +43,33 @@ export type RuntimeProviderDefinition = Omit<ProviderDefinition, "actions"> & {
  * `/api/actions/:actionId`. List views read metadata only.
  */
 export type RuntimeActionSummary = Omit<RuntimeActionDefinition, "inputSchema" | "outputSchema">;
+export type ProviderHeader = Omit<RuntimeProviderDefinition, "actions">;
+
+export interface DeferredCatalog {
+  providers: ProviderHeader[];
+  /** A selection is a loading hint. The returned view may include other services. */
+  select(services?: readonly string[]): Promise<CatalogStore>;
+  getAction(id: string): Promise<RuntimeActionDefinition | undefined>;
+  allActions?(): Promise<RuntimeActionDefinition[]>;
+}
+
+export type CatalogSource = CatalogStore | DeferredCatalog;
+
+/** In-memory catalogs already have every summary. Callers still apply their own filters. */
+export async function selectCatalog(source: CatalogSource, services?: readonly string[]): Promise<CatalogStore> {
+  return "select" in source ? source.select(services) : source;
+}
+
+export async function getActionSummary(source: CatalogSource, id: string): Promise<RuntimeActionSummary | undefined> {
+  return (await selectCatalog(source, [id.split(".", 1)[0]!])).actionsById.get(id);
+}
+
+export async function readAllActions(source: CatalogSource): Promise<RuntimeActionDefinition[]> {
+  if ("allActions" in source && source.allActions) return source.allActions();
+  const catalog = await selectCatalog(source);
+  return Promise.all(catalog.actions.map(async (action) => (await catalog.getAction(action.id))!));
+}
+
 export type CatalogProviderMetadata = Omit<ProviderDefinition, "actions"> & {
   actions: readonly Omit<ActionDefinition, "inputSchema" | "outputSchema">[];
 };
@@ -141,7 +168,7 @@ export function createCatalogStore(
 /** Build runtime metadata without reading action schemas; callers supply the explicit detail reader. */
 export function createCatalogFromMetadata(
   providers: CatalogProviderMetadata[],
-  readAction: (id: string) => Promise<ActionDefinition>,
+  readAction: (id: string) => Promise<Pick<ActionDefinition, "id" | "inputSchema" | "outputSchema">>,
   options: CreateCatalogStoreOptions,
 ): CatalogStore {
   const sortedProviders = sortProviders(providers);
@@ -163,28 +190,28 @@ export function createCatalogFromMetadata(
     };
   });
   const actions = runtimeProviders.flatMap((provider) => provider.actions);
-  const providerSummaries = runtimeProviders.map((provider) => toProviderSummary(provider));
-  const providerSummariesJson = JSON.stringify(providerSummaries);
-
-  const englishDisplay: ProviderDisplayCatalog = {
-    providers: runtimeProviders,
-    providerSummariesJson: new TextEncoder().encode(providerSummariesJson),
-    providerSummariesEtag: weakEtag(providerSummariesJson),
-  };
-  const displays = new Map<CatalogLocale, ProviderDisplayCatalog>([["en", englishDisplay]]);
+  const displays = new Map<CatalogLocale, ProviderDisplayCatalog>();
 
   const actionsById = new Map(actions.map((action) => [action.id, action]));
   // Follow the source object's lifetime so the file LRU still controls schema retention.
-  const definitions = new WeakMap<ActionDefinition, RuntimeActionDefinition>();
+  const definitions = new WeakMap<
+    Pick<ActionDefinition, "id" | "inputSchema" | "outputSchema">,
+    RuntimeActionDefinition
+  >();
   return {
     providers: runtimeProviders,
     // TextEncoder rather than Buffer: the Cloudflare Workers build shares this function.
-    providerSummariesJson: englishDisplay.providerSummariesJson,
-    providerSummariesEtag: englishDisplay.providerSummariesEtag,
+    get providerSummariesJson() {
+      return this.getProviderDisplay("en").providerSummariesJson;
+    },
+    get providerSummariesEtag() {
+      return this.getProviderDisplay("en").providerSummariesEtag;
+    },
     getProviderDisplay(locale) {
       const existing = displays.get(locale);
       if (existing) return existing;
-      const providers = runtimeProviders.map((provider) => localizeProvider(provider, locale));
+      const providers =
+        locale === "en" ? runtimeProviders : runtimeProviders.map((provider) => localizeProvider(provider, locale));
       const json = JSON.stringify(providers.map((provider) => toProviderSummary(provider, locale)));
       const display = {
         providers,

@@ -237,6 +237,7 @@ describe("ConnectionService", () => {
   it("orders Marketplace entries after stored and no_auth connections", async () => {
     const services = ["uptimerobot", "hackernews", "database"];
     const marketplace = {
+      ensureInitialized: async () => {},
       getSnapshot: () => ({
         definition: { id: "community", name: "Community", pricing: { model: "included" } },
         actionsByService: new Map(services.map((service) => [service, new Set([`${service}.example`])])),
@@ -277,6 +278,7 @@ describe("ConnectionService", () => {
 
   it("derives an explicit Marketplace connection name from discovery metadata", async () => {
     const marketplace = {
+      ensureInitialized: async () => {},
       getSnapshot: () => ({
         definition: { id: "community" },
         actionsByService: new Map([["uptimerobot", new Set(["uptimerobot.status"])]]),

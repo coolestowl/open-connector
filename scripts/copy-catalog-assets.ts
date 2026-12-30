@@ -1,8 +1,12 @@
+import type { ProviderDefinition } from "../src/core/types.ts";
+import type { CatalogAssetIndex } from "../src/server/cloudflare/catalog-assets.ts";
 import type { CloudflareRegistry } from "./generate-provider-registry.ts";
 
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { assertProviderId } from "../src/core/provider-id.ts";
+import { resolveProviderScenario } from "../src/core/provider-scenarios.ts";
 import { assertKnownProviders, providerAllowlistVariable, readProviderAllowlist } from "./provider-allowlist.ts";
 
 export const defaultCatalogChunkBytes = 4 * 1024 * 1024;
@@ -16,12 +20,6 @@ export interface CopyCatalogAssetsOptions {
    * not catalog files: `createCloudflareWorker({ customProviders })` merges them into the catalog when it loads.
    */
   providers?: readonly string[] | undefined;
-}
-
-export interface CatalogAssetIndex {
-  version: 1;
-  providerCount: number;
-  chunks: string[];
 }
 
 /** Copy generated provider definitions into deterministic, size-bounded static asset chunks. */
@@ -43,26 +41,57 @@ export async function copyCatalogAssets(options: CopyCatalogAssetsOptions): Prom
       try {
         return {
           filename: entry.name,
-          json: JSON.stringify(JSON.parse(content) as unknown),
+          definition: JSON.parse(content) as ProviderDefinition,
         };
       } catch (cause) {
         throw new Error(`Failed to parse catalog provider file: ${entry.name}`, { cause });
       }
     }),
   );
-  const chunks = createChunks(providers, maxChunkBytes);
-
-  await rm(options.targetDir, { recursive: true, force: true });
-  await mkdir(options.targetDir, { recursive: true });
+  const chunks = createChunks(
+    providers.map(({ filename, definition }) => ({ filename, json: JSON.stringify(definition) })),
+    maxChunkBytes,
+  );
 
   const chunkNames = chunks.map((_, index) => `apps-${index.toString().padStart(4, "0")}.json`);
   const index: CatalogAssetIndex = {
-    version: 1,
+    version: 2,
     providerCount: providers.length,
     chunks: chunkNames,
+    providers: providers.map(({ filename, definition }) => {
+      const { actions, ...header } = definition;
+      assertProviderId(header.service);
+      if (
+        filename !== `${header.service}.json` ||
+        actions.some((action) => action.service !== header.service || !action.id.startsWith(`${header.service}.`))
+      )
+        throw new Error(`Inconsistent catalog service in ${filename}`);
+      return { ...header, scenario: resolveProviderScenario(header), actionCount: actions.length };
+    }),
   };
 
+  const metadata = providers.map(({ definition }) =>
+    definition.actions.map(({ inputSchema: _input, outputSchema: _output, ...summary }) => summary),
+  );
+  await rm(options.targetDir, { recursive: true, force: true });
+  await mkdir(options.targetDir, { recursive: true });
+  await Promise.all(["metadata", "schemas"].map((directory) => mkdir(join(options.targetDir, directory))));
+
+  for (let start = 0; start < providers.length; start += 32) {
+    await Promise.all(
+      providers.slice(start, start + 32).map(async ({ filename, definition }, offset) => {
+        await writeFile(join(options.targetDir, "metadata", filename), JSON.stringify(metadata[start + offset]));
+        await writeFile(
+          join(options.targetDir, "schemas", filename),
+          JSON.stringify(
+            definition.actions.map(({ id, inputSchema, outputSchema }) => ({ id, inputSchema, outputSchema })),
+          ),
+        );
+      }),
+    );
+  }
   await Promise.all([
+    writeFile(join(options.targetDir, "metadata.json"), JSON.stringify(metadata)),
     writeFile(join(options.targetDir, "index.json"), `${JSON.stringify(index)}\n`),
     ...chunks.map((chunk, index) => writeFile(join(options.targetDir, chunkNames[index]!), chunk)),
   ]);

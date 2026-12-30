@@ -1,4 +1,4 @@
-import type { CatalogStore } from "./catalog-store.ts";
+import type { CatalogSource } from "./catalog-store.ts";
 import type { IConnectionStore, StoredConnection } from "./connection-store.ts";
 import type { ActionPolicySnapshot } from "./core/action-policy.ts";
 import type { ActionDefinition, ActionExecutor, ProviderDefinition, ResolvedCredential } from "./core/types.ts";
@@ -238,6 +238,98 @@ describe("MCP server", () => {
     );
   });
 
+  it("selects connected apps in one scoped read before loading metadata and paginating", async () => {
+    const providers = ["alpha", "beta", "blocked", "denied", "expired", "other"].map((service) => ({
+      ...authenticatedProvider,
+      service,
+      displayName: service,
+      actions: [{ ...getAccountAction, id: `${service}.get_account`, service }],
+    }));
+    const catalog = createCatalogStore([...providers, exampleProvider]);
+    // A catalog selection is only a loading hint. Even an unfiltered view must return the right page.
+    const select = vi.fn(async () => catalog);
+    const getAction = vi.fn(catalog.getAction);
+    const store = new MemoryConnectionStore([
+      ...providers.map(({ service }) => ({
+        id: service,
+        service,
+        revision: "1",
+        connectionName: "default",
+        scope: service === "other" ? "other" : "team",
+        credential:
+          service === "expired"
+            ? {
+                authType: "oauth2" as const,
+                accessToken: "expired",
+                tokenType: "Bearer",
+                profile: defaultCredential.profile,
+                metadata: { oauthReauthRequired: true },
+              }
+            : defaultCredential,
+      })),
+      {
+        id: "work",
+        service: "alpha",
+        revision: "1",
+        connectionName: "work",
+        scope: "team",
+        credential: secondaryCredential,
+      },
+    ]);
+    const list = vi.spyOn(store, "list");
+    await withMcpClient(
+      async (client) => {
+        const args = { connectedOnly: true, limit: 1 };
+        const first = await client.callTool({ name: "list_apps", arguments: args });
+        expect(first.structuredContent).toEqual({
+          ok: true,
+          data: [{ service: "alpha", displayName: "alpha" }],
+          nextCursor: "1",
+        });
+        expect(list).toHaveBeenCalledExactlyOnceWith({ scope: "team" });
+        expect(select).toHaveBeenCalledExactlyOnceWith(["alpha", "beta", "blocked"]);
+        const next = await client.callTool({ name: "list_apps", arguments: { ...args, cursor: "1" } });
+        expect(next.structuredContent).toEqual({
+          ok: true,
+          data: [{ service: "beta", displayName: "beta" }],
+          nextCursor: null,
+        });
+        const match = await client.callTool({ name: "list_apps", arguments: { ...args, query: "BETA" } });
+        expect(match.structuredContent).toEqual(next.structuredContent);
+        expect(getAction).not.toHaveBeenCalled();
+      },
+      {
+        catalog: { providers: catalog.providers, select, getAction },
+        store,
+        runtimeGrant: {
+          tokenId: "token-1",
+          scope: "team",
+          allowedActions: [],
+          blockedActions: ["blocked.get_account"],
+          allowedProxies: [],
+          allowedConnections: ["alpha", "work", "beta", "blocked", "expired", "other"],
+        },
+      },
+    );
+  });
+
+  it("keeps catalog browsing independent of connections and excludes no-auth apps from connected apps", async () => {
+    const store = new MemoryConnectionStore();
+    const list = vi.spyOn(store, "list");
+    await withMcpClient(
+      async (client) => {
+        for (const args of [{}, { connectedOnly: false }]) {
+          const apps = await client.callTool({ name: "list_apps", arguments: args });
+          expect(apps.structuredContent).toMatchObject({ data: [{ service: "example" }] });
+        }
+        expect(list).not.toHaveBeenCalled();
+        const connected = await client.callTool({ name: "list_apps", arguments: { connectedOnly: true } });
+        expect(connected.structuredContent).toEqual({ ok: true, data: [], nextCursor: null });
+      },
+      { store },
+    );
+  });
+
   it("paginates connection summaries without profiles", async () => {
     await withAuthenticatedMcpClient(async (client) => {
       const first = await client.callTool({
@@ -258,6 +350,7 @@ describe("MCP server", () => {
     { name: "search_actions", arguments: { query: " " } },
     { name: "search_actions", arguments: { query: "echo", limit: 21 } },
     { name: "list_connections", arguments: {} },
+    { name: "list_apps", arguments: { connectedOnly: "false" } },
     { name: "list_apps", arguments: { cursor: "-1" } },
     { name: "list_apps", arguments: { limit: 51 } },
   ])("rejects invalid discovery inputs: %j", async (request) => {
@@ -324,6 +417,7 @@ describe("MCP server", () => {
       const instructions = client.getInstructions();
 
       expect(instructions).toBeTypeOf("string");
+      expect(instructions).toContain("connectedOnly");
       expect(instructions).toContain("use list_connections before choosing among multiple accounts");
       expect(instructions).toContain("Call get_action_guide before execute_action");
     });
@@ -938,7 +1032,8 @@ interface McpPolicyOptions {
 interface McpClientOptions extends McpPolicyOptions {
   runs?: MemoryRunLogStore;
   signal?: AbortSignal;
-  catalog?: CatalogStore;
+  catalog?: CatalogSource;
+  store?: IConnectionStore;
   outputMode?: McpOutputMode;
 }
 
@@ -952,7 +1047,7 @@ function policySnapshotFor(policy: McpPolicyOptions): () => Promise<ActionPolicy
 
 async function withMcpClient(
   run: (client: Client) => Promise<void>,
-  { runs = new MemoryRunLogStore(), ...policy }: McpClientOptions = {},
+  { runs = new MemoryRunLogStore(), store = new MemoryConnectionStore(), ...policy }: McpClientOptions = {},
 ): Promise<void> {
   const catalog =
     policy.catalog ??
@@ -963,7 +1058,7 @@ async function withMcpClient(
   const connections = new ConnectionService({
     catalog,
     providerLoader,
-    store: new MemoryConnectionStore(),
+    store,
   });
   const actions = new ActionRunner({
     catalog,

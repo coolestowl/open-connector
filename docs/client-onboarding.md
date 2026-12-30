@@ -40,6 +40,7 @@ Add this server to an MCP client supporting remote HTTP servers and Authorizatio
 For unauthenticated runtimes, remove `headers`. The endpoint supports stateless POST JSON-RPC;
 it does not provide a persistent GET SSE stream.
 
+To see which connected services the current token can access, call `list_apps({ "connectedOnly": true })`.
 Ask the agent to use `search_actions` to find an Action, then `get_action_guide` to inspect its
 contract. Use `list_connections` when you need to choose an account, and `execute_action` to run it.
 A first call requiring no provider credentials is:

@@ -294,8 +294,15 @@ known local execution and connection state; it does not validate credentials ups
 Schemas are loaded only when requesting a guide or executing an action.
 
 `list_apps` browses provider names, optionally filtered by `query`. Providers with
-no policy-allowed actions are omitted. `list_connections` requires a `service` and
-returns account labels, connection names, default selection, and availability.
+no policy-allowed actions are omitted. To discover connected services, call
+`list_apps({ "connectedOnly": true })`. This returns each provider once if the
+current token can access at least one connection that uses authentication and
+does not require reauthorization. The filter uses local connection state without
+contacting providers to validate credentials. It applies before pagination and
+defaults to `false`.
+
+`list_connections` requires a `service` and returns account labels, connection
+names, default selection, and availability.
 Virtual no-auth entries are omitted because they require no account selection.
 Both lists accept `limit` (default 20, maximum 50) and return a top-level
 `nextCursor` beside `ok` and `data`. Pass that cursor with the same filters to read

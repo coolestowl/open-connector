@@ -1,3 +1,5 @@
+export type WaitUntil = (promise: Promise<unknown>) => void;
+
 /**
  * A one-slot promise cache for work that should run once per process and be shared by every caller.
  *
@@ -10,6 +12,11 @@
  */
 export class PromiseCache<T> {
   private entry: PromiseCacheEntry<T> | undefined;
+  private readonly waitUntil?: WaitUntil;
+
+  constructor(waitUntil?: WaitUntil) {
+    this.waitUntil = waitUntil;
+  }
 
   /**
    * Return the cached promise for `key`, creating and memoizing it when the slot holds another key
@@ -22,6 +29,7 @@ export class PromiseCache<T> {
     }
 
     const entry: PromiseCacheEntry<T> = { key, value: create() };
+    this.waitUntil?.(entry.value);
     this.entry = entry;
     // Evict only while this entry still owns the slot: a different key may have replaced it while
     // the promise was in flight, and that newer entry must survive.
