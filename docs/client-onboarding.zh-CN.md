@@ -35,6 +35,7 @@ MCP、CLI 或 SDK。下方配置和 Action 详情中的代码示例会使用这�
 
 未开启鉴权时删除 `headers`。网关使用无状态的 POST JSON-RPC，不提供持续 GET SSE 流。
 
+调用 `list_apps({ "connectedOnly": true })` 可查看当前令牌有权访问的已连接服务。
 让 Agent 通过 `search_actions` 查找能力，通过 `get_action_guide` 读取参数与契约，需要选择
 账号时调用 `list_connections`，最后使用 `execute_action` 执行。
 

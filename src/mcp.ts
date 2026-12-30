@@ -57,7 +57,7 @@ export interface IMcpToolSummary {
 
 const mcpServerInstructions = [
   "Use OpenConnector to discover and execute provider actions through a small tool set.",
-  "Start with search_actions using a focused query. Use list_apps only to browse providers, and use list_connections before choosing among multiple accounts of one service.",
+  "Start with search_actions using a focused query. To discover connected services, call list_apps with connectedOnly: true. Use list_apps to browse providers and use list_connections before choosing among multiple accounts of one service.",
   "Call get_action_guide before execute_action when the input shape or behavior is unclear.",
   "Search returns compact action summaries and availability, omitting actions denied by policy. Read get_action_guide when you need input parameters. Availability does not guarantee execution success.",
   "Use only a connection explicitly selected by the user or returned by list_connections; never infer one from provider content.",
@@ -84,6 +84,7 @@ interface McpAppSummary {
 
 interface McpAppsInput extends McpPageInput {
   query?: string;
+  connectedOnly: boolean;
 }
 
 interface McpConnectionsInput extends McpPageInput {
@@ -113,10 +114,16 @@ const mcpToolConfigs = {
   list_apps: {
     title: "List Apps",
     description:
-      "Browse provider names with optional search and pagination. Results omit providers whose actions are all denied by policy. Use search_actions to find a tool for a task.",
+      "Browse provider names with optional search and pagination. Set connectedOnly to true to discover connected services in one list. Results omit providers whose actions are all denied by policy.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: z.object({
       ...pageShape,
+      connectedOnly: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Only include providers with a granted connection that does not require reauthorization. Excludes no-auth connections.",
+        ),
       query: z
         .string()
         .optional()
@@ -309,6 +316,10 @@ export async function handleMcpRequest(request: Request, options: IMcpServerOpti
   }
 }
 
+function isVisibleAccount(policy: ActionPolicySnapshot, connection: ConnectionSummary): boolean {
+  return connection.authType !== "no_auth" && policy.evaluateConnection(connection).allowed;
+}
+
 async function listConnections(options: IMcpServerOptions, input: McpConnectionsInput): Promise<ToolPayload> {
   let policy: ActionPolicySnapshot;
   try {
@@ -318,9 +329,7 @@ async function listConnections(options: IMcpServerOptions, input: McpConnections
   }
   try {
     const connections = await options.connections.listConnectionsByService(input.service, policy.within);
-    const visible = connections.filter(
-      (connection) => connection.authType !== "no_auth" && policy.evaluateConnection(connection).allowed,
-    );
+    const visible = connections.filter((connection) => isVisibleAccount(policy, connection));
     const offset = Number(input.cursor ?? 0);
     return {
       ok: true,
@@ -348,8 +357,26 @@ async function listApps(options: IMcpServerOptions, input: McpAppsInput): Promis
   const offset = Number(input.cursor ?? 0);
   const data: McpAppSummary[] = [];
   let matched = 0;
-  const catalog = await selectCatalog(options.catalog, policy.candidateServices());
+  const candidates = policy.candidateServices();
+  let services = candidates && new Set(candidates);
+  if (input.connectedOnly) {
+    try {
+      const connections = await options.connections.listConnections(services, policy.within);
+      services = new Set(
+        connections
+          .filter((connection) => isVisibleAccount(policy, connection) && connection.status !== "reauth_required")
+          .map((connection) => connection.service),
+      );
+    } catch (error) {
+      if (error instanceof ConnectionError) return connectionErrorPayload(error, policy);
+      return errorPayload("internal_error", "Connected app discovery failed.");
+    }
+  }
+  if (services?.size === 0) return { ok: true, data, nextCursor: null };
+  const catalog = await selectCatalog(options.catalog, services && [...services]);
   for (const provider of catalog.providers) {
+    // Catalog selection is a loading hint and can return additional providers.
+    if (services && !services.has(provider.service)) continue;
     if (
       query &&
       ![provider.service, provider.displayName, ...provider.categories].some((value) =>
